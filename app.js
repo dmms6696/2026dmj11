@@ -105,7 +105,14 @@ let state = {
   galleryStatus: "idle",
   galleryError: "",
   galleryActiveAlbumId: "",
+  galleryActivePhotoId: "",
   isAppLocked: false,
+  pushConfig: {
+    enabled: false,
+    appId: "",
+    externalId: "",
+  },
+  pushError: "",
 };
 
 const app = document.querySelector("#app");
@@ -113,6 +120,10 @@ const loginPanel = document.querySelector(".login-panel");
 const toast = document.querySelector("#toast");
 const networkLock = document.querySelector("#networkLock");
 let isOfflineLocked = false;
+let oneSignalClient = null;
+let oneSignalInitPromise = null;
+let pushIdentityExternalId = "";
+let pushIdentityOperation = Promise.resolve();
 
 const labels = {
   school: "학교",
@@ -317,6 +328,197 @@ function showToast(message) {
   showToast.timer = window.setTimeout(() => toast.classList.remove("is-visible"), 1800);
 }
 
+function isStandaloneApp() {
+  return window.matchMedia?.("(display-mode: standalone)").matches || window.navigator.standalone === true;
+}
+
+function isIosDevice() {
+  return /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+}
+
+function isSecurePushOrigin() {
+  return location.protocol === "https:" || ["localhost", "127.0.0.1"].includes(location.hostname);
+}
+
+function applyPushConfig(config) {
+  state.pushConfig = {
+    enabled: Boolean(config?.enabled && config?.appId),
+    appId: String(config?.appId || ""),
+    externalId: String(config?.externalId || ""),
+  };
+  state.pushError = "";
+  renderPushStatus();
+
+  if (state.role === "student" && state.pushConfig.externalId) {
+    connectPushIdentity().catch((error) => {
+      state.pushError = error?.message || "알림 연결에 실패했습니다.";
+      renderPushStatus();
+    });
+  }
+}
+
+function ensureOneSignalReady() {
+  if (oneSignalClient) return Promise.resolve(oneSignalClient);
+  if (oneSignalInitPromise) return oneSignalInitPromise;
+  if (!state.pushConfig.enabled) {
+    return Promise.reject(new Error("알림 서비스 설정이 완료되지 않았습니다."));
+  }
+  if (!isSecurePushOrigin()) {
+    return Promise.reject(new Error("알림은 배포된 HTTPS 앱에서만 사용할 수 있습니다."));
+  }
+
+  const workerUrl = new URL("./push/onesignal/OneSignalSDKWorker.js", window.location.href);
+  const workerScope = new URL("./push/onesignal/", window.location.href);
+  window.OneSignalDeferred = window.OneSignalDeferred || [];
+  oneSignalInitPromise = new Promise((resolve, reject) => {
+    window.OneSignalDeferred.push(async (OneSignal) => {
+      try {
+        await OneSignal.init({
+          appId: state.pushConfig.appId,
+          allowLocalhostAsSecureOrigin: true,
+          notifyButton: { enable: false },
+          serviceWorkerPath: workerUrl.pathname.replace(/^\/+/, ""),
+          serviceWorkerParam: { scope: workerScope.pathname },
+        });
+        oneSignalClient = OneSignal;
+        OneSignal.Notifications.addEventListener("permissionChange", renderPushStatus);
+        OneSignal.User.PushSubscription.addEventListener("change", renderPushStatus);
+        renderPushStatus();
+        resolve(OneSignal);
+      } catch (error) {
+        oneSignalInitPromise = null;
+        reject(error);
+      }
+    });
+  });
+  return oneSignalInitPromise;
+}
+
+async function connectPushIdentity() {
+  const targetExternalId = state.pushConfig.externalId;
+  if (state.role !== "student" || !targetExternalId) return;
+  pushIdentityOperation = pushIdentityOperation.catch(() => {}).then(async () => {
+    if (state.role !== "student" || state.pushConfig.externalId !== targetExternalId) return;
+    const OneSignal = await ensureOneSignalReady();
+    if (pushIdentityExternalId !== targetExternalId) {
+      await OneSignal.login(targetExternalId);
+      pushIdentityExternalId = targetExternalId;
+    }
+    renderPushStatus();
+  });
+  return pushIdentityOperation;
+}
+
+async function disconnectPushIdentity() {
+  if (!state.pushConfig.enabled && !oneSignalClient && !oneSignalInitPromise) return;
+  pushIdentityOperation = pushIdentityOperation.catch(() => {}).then(async () => {
+    try {
+      const OneSignal = await ensureOneSignalReady();
+      await OneSignal.logout();
+    } catch {
+      // Logging out of the classroom app must continue even if push cleanup fails.
+    } finally {
+      pushIdentityExternalId = "";
+      renderPushStatus();
+    }
+  });
+  return pushIdentityOperation;
+}
+
+function pushPermissionState() {
+  if (typeof Notification === "undefined") return "unsupported";
+  return Notification.permission;
+}
+
+function renderPushStatus() {
+  const card = qs("#pushCard");
+  const title = qs("#pushStatusTitle");
+  const text = qs("#pushStatusText");
+  const button = qs("#pushEnableButton");
+  if (!card || !title || !text || !button) return;
+
+  card.classList.remove("is-enabled", "is-blocked");
+  button.disabled = true;
+  button.textContent = "알림 받기";
+
+  if (!state.pushConfig.enabled) {
+    title.textContent = "알림 기능 준비 전";
+    text.textContent = "선생님이 알림 서비스 설정을 마치면 사용할 수 있어요.";
+    return;
+  }
+  if (!isSecurePushOrigin()) {
+    title.textContent = "배포된 앱에서 설정";
+    text.textContent = "GitHub에 배포된 홈 화면 앱에서 알림을 켜 주세요.";
+    return;
+  }
+  if (isIosDevice() && !isStandaloneApp()) {
+    title.textContent = "홈 화면 앱에서 설정";
+    text.textContent = "아이폰은 홈 화면에 추가한 앱에서 알림을 켤 수 있어요.";
+    return;
+  }
+  if (state.pushError) {
+    title.textContent = "알림 연결 확인 필요";
+    text.textContent = state.pushError;
+    button.disabled = false;
+    return;
+  }
+
+  const permission = pushPermissionState();
+  if (permission === "denied") {
+    card.classList.add("is-blocked");
+    title.textContent = "알림이 차단되어 있어요";
+    text.textContent = "휴대폰 설정에서 이 앱의 알림을 허용해 주세요.";
+    button.textContent = "설정 필요";
+    return;
+  }
+  if (!oneSignalClient || pushIdentityExternalId !== state.pushConfig.externalId) {
+    title.textContent = "알림 준비 중";
+    text.textContent = "현재 학생 계정과 알림을 연결하고 있어요.";
+    return;
+  }
+
+  const optedIn = Boolean(oneSignalClient.User.PushSubscription.optedIn);
+  if (permission === "granted" && optedIn) {
+    card.classList.add("is-enabled");
+    title.textContent = "알림을 받고 있어요";
+    text.textContent = "공지, 설문, 포인트, 갤러리와 아이템 해금을 알려드려요.";
+    button.textContent = "알림 끄기";
+    button.disabled = false;
+    return;
+  }
+
+  title.textContent = "새 소식을 알림으로 받기";
+  text.textContent = "버튼을 누른 뒤 휴대폰의 알림 허용을 선택해 주세요.";
+  button.disabled = false;
+}
+
+async function togglePushNotifications() {
+  state.pushError = "";
+  const OneSignal = await ensureOneSignalReady();
+  await connectPushIdentity();
+
+  if (OneSignal.Notifications.permission && OneSignal.User.PushSubscription.optedIn) {
+    await OneSignal.User.PushSubscription.optOut();
+    renderPushStatus();
+    showToast("알림을 껐습니다.");
+    return;
+  }
+
+  if (!OneSignal.Notifications.permission) {
+    await OneSignal.Notifications.requestPermission();
+  }
+  if (!OneSignal.Notifications.permission) {
+    renderPushStatus();
+    showToast("휴대폰에서 알림을 허용해야 받을 수 있습니다.");
+    return;
+  }
+  if (!OneSignal.User.PushSubscription.optedIn) {
+    await OneSignal.User.PushSubscription.optIn();
+  }
+  renderPushStatus();
+  showToast("알림 받기가 설정되었습니다.");
+}
+
 function setAppBusy(isBusy, message = "처리 중입니다.") {
   state.isAppLocked = isBusy;
   app.classList.toggle("is-busy", isBusy);
@@ -507,33 +709,57 @@ function pointLogFromApi(entry) {
   };
 }
 
+function galleryDateTimestamp(value) {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  const text = String(value || "").trim();
+  if (!text) return 0;
+  const parts = text.match(/^(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2})(?::(\d{2}))?$/);
+  const timestamp = parts
+    ? new Date(Number(parts[1]), Number(parts[2]) - 1, Number(parts[3]), Number(parts[4]), Number(parts[5]), Number(parts[6] || 0)).getTime()
+    : Date.parse(text);
+  return Number.isFinite(timestamp) ? timestamp : 0;
+}
+
 function galleryFromApi(gallery) {
+  const albums = (gallery?.albums || []).map((album) => {
+    const photos = (album.photos || []).map((photo) => ({
+      id: photo.photoId || "",
+      title: photo.title || "사진",
+      fileName: photo.fileName || photo.name || photo.title || "",
+      mediaType: galleryMediaTypeFromApi(photo),
+      mimeType: photo.mimeType || "",
+      thumbnailUrl: photo.thumbnailUrl || "",
+      imageUrl: photo.imageUrl || photo.thumbnailUrl || "",
+      videoUrl: photo.videoUrl || photo.downloadUrl || "",
+      downloadUrl: photo.downloadUrl || "",
+      previewUrl: photo.previewUrl || photo.viewUrl || "",
+      viewUrl: photo.viewUrl || photo.previewUrl || "",
+      createdAt: photo.createdAt || "",
+      updatedAt: photo.updatedAt || "",
+      updatedTimestamp:
+        Number(photo.updatedTimestamp || 0) || galleryDateTimestamp(photo.updatedAt || photo.createdAt),
+    }));
+    const latestPhotoTimestamp = photos.reduce((latest, photo) => Math.max(latest, photo.updatedTimestamp), 0);
+    return {
+      id: album.albumId || "",
+      title: album.title || "앨범",
+      photoCount: Number(album.photoCount || photos.length || 0),
+      coverUrl: album.coverUrl || "",
+      updatedAt: album.updatedAt || "",
+      updatedTimestamp:
+        Number(album.updatedTimestamp || 0) || galleryDateTimestamp(album.updatedAt) || latestPhotoTimestamp,
+      photos,
+    };
+  });
+  albums.sort((a, b) => b.updatedTimestamp - a.updatedTimestamp || a.title.localeCompare(b.title, "ko"));
+
   return {
     warning:
       gallery?.warning ||
       "이 갤러리의 사진과 영상은 동명중 1-1 학급 구성원만 보기 위한 자료입니다. 저장, 캡처, 외부 공유를 하지 말아 주세요.",
     rootFolderName: gallery?.rootFolderName || "우리반 갤러리",
     updatedAt: gallery?.updatedAt || "",
-    albums: (gallery?.albums || []).map((album) => ({
-      id: album.albumId || "",
-      title: album.title || "앨범",
-      photoCount: Number(album.photoCount || album.photos?.length || 0),
-      coverUrl: album.coverUrl || "",
-      photos: (album.photos || []).map((photo) => ({
-        id: photo.photoId || "",
-        title: photo.title || "사진",
-        fileName: photo.fileName || photo.name || photo.title || "",
-        mediaType: galleryMediaTypeFromApi(photo),
-        mimeType: photo.mimeType || "",
-        thumbnailUrl: photo.thumbnailUrl || "",
-        imageUrl: photo.imageUrl || photo.thumbnailUrl || "",
-        videoUrl: photo.videoUrl || photo.downloadUrl || "",
-        downloadUrl: photo.downloadUrl || "",
-        previewUrl: photo.previewUrl || photo.viewUrl || "",
-        viewUrl: photo.viewUrl || photo.previewUrl || "",
-        createdAt: photo.createdAt || "",
-      })),
-    })),
+    albums,
   };
 }
 
@@ -613,6 +839,9 @@ function applyStudentPayload(home) {
   if (!home) return;
 
   applyAvatarItemsFromApi(home.avatarItems);
+  if (home.pushConfig) {
+    applyPushConfig(home.pushConfig);
+  }
 
   if (Array.isArray(home.leaderboard) && home.leaderboard.length) {
     replaceStudentsFromApi(home.leaderboard);
@@ -653,6 +882,10 @@ function applyTeacherPayload(dashboard) {
   if (!dashboard) return;
 
   applyAvatarItemsFromApi(dashboard.avatarItems);
+  if (dashboard.pushConfig) {
+    applyPushConfig(dashboard.pushConfig);
+    disconnectPushIdentity();
+  }
 
   if (Array.isArray(dashboard.students)) {
     replaceStudentsFromApi(dashboard.students);
@@ -687,6 +920,9 @@ function applyTeacherPayload(dashboard) {
 async function loadPublicData() {
   try {
     const data = await apiRequest("getPublicData");
+    if (data.pushConfig) {
+      applyPushConfig(data.pushConfig);
+    }
     replaceStudentsFromApi(data.students || []);
     if (Object.prototype.hasOwnProperty.call(data, "classGoal")) {
       state.classGoal = classGoalFromApi(data.classGoal);
@@ -1328,6 +1564,22 @@ function activeGalleryAlbum() {
   return galleryAlbums().find((album) => album.id === state.galleryActiveAlbumId) || null;
 }
 
+function selectGalleryAlbum(albumId) {
+  state.galleryActiveAlbumId = albumId;
+  state.galleryActivePhotoId = "";
+  renderGallery();
+
+  const photoSection = qs("#galleryPhotoSection");
+  if (!photoSection || photoSection.hidden) return;
+  const behavior = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth";
+  window.requestAnimationFrame(() => {
+    window.requestAnimationFrame(() => {
+      photoSection.scrollIntoView({ behavior, block: "start" });
+      photoSection.focus({ preventScroll: true });
+    });
+  });
+}
+
 function maybeLoadGallery() {
   if (state.activeTab === "gallery" && state.galleryStatus === "idle") {
     loadGallery();
@@ -1453,88 +1705,19 @@ function findGalleryPhoto(photoId) {
   return null;
 }
 
-function openGalleryPhoto(photoId) {
-  const photo = findGalleryPhoto(photoId);
-  const lightbox = qs("#galleryLightbox");
-  if (!photo || !lightbox) return;
-  const image = qs("#galleryLightboxImage");
-  const video = qs("#galleryLightboxVideo");
-  const videoToggle = qs("#galleryVideoToggle");
-  const frame = qs("#galleryLightboxFrame");
-  if (!image) return;
-  const isVideo = isGalleryVideo(photo);
-  const showDrivePreview = () => {
-    const previewUrl = galleryPreviewUrl(photo);
-    if (!previewUrl || !frame) {
-      showToast("영상을 불러오지 못했습니다.");
-      return;
-    }
-    if (video) {
-      video.hidden = true;
-      video.pause();
-      video.removeAttribute("src");
-    }
-    if (videoToggle) videoToggle.hidden = true;
-    frame.hidden = false;
-    frame.src = previewUrl;
-    frame.title = photo.title;
-  };
-
-  if (isVideo) {
-    image.hidden = true;
-    image.removeAttribute("src");
-    if (frame) {
-      frame.hidden = true;
-      frame.removeAttribute("src");
-    }
-    if (video) {
-      video.hidden = true;
-      video.pause();
-      video.removeAttribute("src");
-      video.removeAttribute("controls");
-      video.setAttribute("playsinline", "");
-      video.setAttribute("webkit-playsinline", "");
-      video.onerror = null;
-    }
-    showDrivePreview();
-  } else {
-    if (frame) {
-      frame.hidden = true;
-      frame.removeAttribute("src");
-    }
-    if (video) {
-      video.hidden = true;
-      video.pause();
-      video.removeAttribute("src");
-      video.removeAttribute("controls");
-      video.onerror = null;
-      video.onplay = null;
-      video.onpause = null;
-      video.onended = null;
-    }
-    if (videoToggle) {
-      videoToggle.hidden = true;
-      videoToggle.textContent = "재생";
-    }
-    image.hidden = false;
-    image.src = photo.imageUrl;
-    image.alt = photo.title;
-  }
-  qs("#galleryLightboxTitle").textContent = photo.title;
-  qs("#galleryLightboxDate").textContent = `${isVideo ? "영상" : "사진"}${photo.createdAt ? ` · ${photo.createdAt}` : ""}`;
-  lightbox.hidden = false;
+function activeGalleryPhotos() {
+  return activeGalleryAlbum()?.photos || [];
 }
 
-function closeGalleryPhoto() {
-  const lightbox = qs("#galleryLightbox");
+function resetGalleryMedia() {
   const image = qs("#galleryLightboxImage");
   const video = qs("#galleryLightboxVideo");
   const videoToggle = qs("#galleryVideoToggle");
   const frame = qs("#galleryLightboxFrame");
-  if (!lightbox || !image) return;
-  lightbox.hidden = true;
-  image.removeAttribute("src");
-  image.hidden = false;
+  if (image) {
+    image.removeAttribute("src");
+    image.hidden = true;
+  }
   if (video) {
     video.pause();
     video.removeAttribute("src");
@@ -1553,6 +1736,73 @@ function closeGalleryPhoto() {
     frame.removeAttribute("src");
     frame.hidden = true;
   }
+}
+
+function openGalleryPhoto(photoId) {
+  const photo = findGalleryPhoto(photoId);
+  const lightbox = qs("#galleryLightbox");
+  if (!photo || !lightbox) return;
+  const photos = activeGalleryPhotos();
+  const photoIndex = photos.findIndex((entry) => entry.id === photo.id);
+  if (photoIndex < 0) return;
+
+  state.galleryActivePhotoId = photo.id;
+  const image = qs("#galleryLightboxImage");
+  const video = qs("#galleryLightboxVideo");
+  const videoToggle = qs("#galleryVideoToggle");
+  const frame = qs("#galleryLightboxFrame");
+  const previousButton = qs("#galleryLightboxPrev");
+  const nextButton = qs("#galleryLightboxNext");
+  if (!image) return;
+  resetGalleryMedia();
+  const isVideo = isGalleryVideo(photo);
+  const showDrivePreview = () => {
+    const previewUrl = galleryPreviewUrl(photo);
+    if (!previewUrl || !frame) {
+      showToast("영상을 불러오지 못했습니다.");
+      return;
+    }
+    frame.hidden = false;
+    frame.src = previewUrl;
+    frame.title = photo.title;
+  };
+
+  if (isVideo) {
+    if (video) {
+      video.setAttribute("playsinline", "");
+      video.setAttribute("webkit-playsinline", "");
+    }
+    showDrivePreview();
+  } else {
+    image.hidden = false;
+    image.src = photo.imageUrl;
+    image.alt = photo.title;
+  }
+  qs("#galleryLightboxTitle").textContent = photo.title;
+  qs("#galleryLightboxDate").textContent = `${isVideo ? "영상" : "사진"}${photo.createdAt ? ` · ${photo.createdAt}` : ""}`;
+  qs("#galleryLightboxPosition").textContent = `${photoIndex + 1} / ${photos.length}`;
+  if (previousButton) previousButton.disabled = photoIndex === 0;
+  if (nextButton) nextButton.disabled = photoIndex === photos.length - 1;
+  lightbox.hidden = false;
+  document.body.classList.add("gallery-viewer-open");
+}
+
+function moveGalleryPhoto(direction) {
+  const photos = activeGalleryPhotos();
+  const currentIndex = photos.findIndex((photo) => photo.id === state.galleryActivePhotoId);
+  if (currentIndex < 0) return;
+  const nextIndex = currentIndex + direction;
+  if (nextIndex < 0 || nextIndex >= photos.length) return;
+  openGalleryPhoto(photos[nextIndex].id);
+}
+
+function closeGalleryPhoto() {
+  const lightbox = qs("#galleryLightbox");
+  if (!lightbox) return;
+  lightbox.hidden = true;
+  resetGalleryMedia();
+  state.galleryActivePhotoId = "";
+  document.body.classList.remove("gallery-viewer-open");
 }
 
 function toggleGalleryVideo() {
@@ -1817,6 +2067,7 @@ function renderAll() {
   renderGallery();
   renderGoalHistory();
   renderStudentDetail();
+  renderPushStatus();
 }
 
 function syncTitleField() {
@@ -2214,7 +2465,9 @@ qs("#logoutButton").addEventListener("click", () => {
   state.galleryStatus = "idle";
   state.galleryError = "";
   state.galleryActiveAlbumId = "";
+  state.galleryActivePhotoId = "";
   clearSavedSession();
+  disconnectPushIdentity();
   qs("#studentPassword").value = "";
   setScreen("login");
   showToast("로그아웃되었습니다.");
@@ -2235,11 +2488,20 @@ qsa("[data-jump-tab]").forEach((button) => {
 
 qs("#galleryRefreshButton").addEventListener("click", () => withAppBusy(() => loadGallery(true), "갤러리를 새로고침 중입니다."));
 
+qs("#pushEnableButton").addEventListener("click", () => withAppBusy(async () => {
+  try {
+    await togglePushNotifications();
+  } catch (error) {
+    state.pushError = error?.message || "알림 설정에 실패했습니다.";
+    renderPushStatus();
+    showToast(state.pushError);
+  }
+}, "알림을 설정하는 중입니다."));
+
 qs("#galleryAlbumList").addEventListener("click", (event) => {
   const button = event.target.closest("[data-gallery-album-id]");
   if (!button) return;
-  state.galleryActiveAlbumId = button.dataset.galleryAlbumId;
-  renderGallery();
+  selectGalleryAlbum(button.dataset.galleryAlbumId);
 });
 
 qs("#galleryPhotoList").addEventListener("click", (event) => {
@@ -2249,6 +2511,32 @@ qs("#galleryPhotoList").addEventListener("click", (event) => {
 });
 
 qs("#galleryLightboxClose").addEventListener("click", closeGalleryPhoto);
+qs("#galleryLightboxPrev").addEventListener("click", () => moveGalleryPhoto(-1));
+qs("#galleryLightboxNext").addEventListener("click", () => moveGalleryPhoto(1));
+
+let gallerySwipeStartX = null;
+let gallerySwipeStartY = null;
+const galleryLightboxStage = qs("#galleryLightboxStage");
+if (galleryLightboxStage) {
+  galleryLightboxStage.addEventListener("touchstart", (event) => {
+    if (event.touches.length !== 1) return;
+    gallerySwipeStartX = event.touches[0].clientX;
+    gallerySwipeStartY = event.touches[0].clientY;
+  }, { passive: true });
+  galleryLightboxStage.addEventListener("touchend", (event) => {
+    if (gallerySwipeStartX === null || gallerySwipeStartY === null || !event.changedTouches.length) return;
+    const deltaX = event.changedTouches[0].clientX - gallerySwipeStartX;
+    const deltaY = event.changedTouches[0].clientY - gallerySwipeStartY;
+    gallerySwipeStartX = null;
+    gallerySwipeStartY = null;
+    if (Math.abs(deltaX) < 48 || Math.abs(deltaX) <= Math.abs(deltaY)) return;
+    moveGalleryPhoto(deltaX < 0 ? 1 : -1);
+  }, { passive: true });
+  galleryLightboxStage.addEventListener("touchcancel", () => {
+    gallerySwipeStartX = null;
+    gallerySwipeStartY = null;
+  }, { passive: true });
+}
 
 const galleryVideoToggleButton = qs("#galleryVideoToggle");
 if (galleryVideoToggleButton) {
@@ -2277,6 +2565,15 @@ qs('[data-tab="gallery"]').addEventListener("dragstart", (event) => {
 });
 
 window.addEventListener("keydown", (event) => {
+  const lightbox = qs("#galleryLightbox");
+  if (lightbox && !lightbox.hidden && event.key === "ArrowLeft") {
+    moveGalleryPhoto(-1);
+    return;
+  }
+  if (lightbox && !lightbox.hidden && event.key === "ArrowRight") {
+    moveGalleryPhoto(1);
+    return;
+  }
   if (event.key === "Escape") {
     closeGalleryPhoto();
   }
