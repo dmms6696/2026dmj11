@@ -2,6 +2,18 @@ const HEADER_ROW = 4;
 const FIRST_DATA_ROW = HEADER_ROW + 1;
 const SESSION_TTL_SECONDS = 6 * 60 * 60;
 const DEFAULT_TIMEZONE = "Asia/Seoul";
+const DEFAULT_GALLERY_ROOT_FOLDER_ID = "1JJsSQX4QAI3YjKDljieR6Le_N38vrRAA";
+const DEFAULT_GALLERY_WARNING = "이 갤러리의 사진과 영상은 동명중 1-1 학급 구성원만 보기 위한 자료입니다. 저장, 캡처, 외부 공유를 하지 말아 주세요.";
+const GALLERY_CACHE_SECONDS = 5 * 60;
+const ONESIGNAL_API_URL = "https://api.onesignal.com/notifications?c=push";
+const PUSH_APP_ID_PROPERTY = "ONESIGNAL_APP_ID";
+const PUSH_API_KEY_PROPERTY = "ONESIGNAL_REST_API_KEY";
+const PUSH_APP_URL_PROPERTY = "CLASSROOM_APP_URL";
+const PUSH_IDENTITY_SECRET_PROPERTY = "PUSH_IDENTITY_SECRET";
+const GALLERY_FOLDER_STATE_PROPERTY = "PUSH_GALLERY_FOLDER_IDS";
+const AVATAR_UNLOCK_STATE_PREFIX = "PUSH_AVATAR_UNLOCKS:";
+const SCHEDULED_NOTIFICATION_HANDLER = "checkScheduledNotifications";
+const SHOP_DEFAULT_TITLE = "POINT MARKET";
 let requestCache_ = {};
 
 function doGet(e) {
@@ -25,6 +37,251 @@ function setupCheck() {
   const data = pingData_();
   Logger.log(JSON.stringify(data, null, 2));
   return data;
+}
+
+function authorizeGalleryAccess() {
+  const data = galleryData_();
+  Logger.log(JSON.stringify({
+    rootFolderName: data.rootFolderName,
+    albumCount: data.albums.length,
+    updatedAt: data.updatedAt,
+  }, null, 2));
+  return data;
+}
+
+function setupPushNotifications() {
+  requestCache_ = {};
+  const config = privatePushConfig_();
+  if (!config.appId || !config.apiKey) {
+    throw appError_("PUSH_CONFIG_REQUIRED", "Set ONESIGNAL_APP_ID and ONESIGNAL_REST_API_KEY in Script Properties first.");
+  }
+
+  pushIdentitySecret_();
+  seedGalleryFolderState_();
+  seedAvatarUnlockState_();
+
+  ScriptApp.getProjectTriggers()
+    .filter((trigger) => trigger.getHandlerFunction() === SCHEDULED_NOTIFICATION_HANDLER)
+    .forEach((trigger) => ScriptApp.deleteTrigger(trigger));
+  ScriptApp.newTrigger(SCHEDULED_NOTIFICATION_HANDLER).timeBased().everyMinutes(5).create();
+
+  const result = {
+    configured: true,
+    appId: config.appId,
+    appUrl: config.appUrl,
+    scheduledHandler: SCHEDULED_NOTIFICATION_HANDLER,
+    intervalMinutes: 5,
+  };
+  Logger.log(JSON.stringify(result, null, 2));
+  return result;
+}
+
+function setupShopSchema() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(30000)) {
+    throw appError_("SHOP_BUSY", "잠시 후 다시 실행해 주세요.");
+  }
+  try {
+    return setupShopSchemaLocked_();
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function setupShopSchemaLocked_() {
+  requestCache_ = {};
+  const sheets = [
+    {
+      name: "ShopProducts",
+      title: "Point Market Products",
+      description: "포인트 마켓 상품과 최초 재고를 관리합니다.",
+      headers: [
+        "product_id", "category", "name", "description", "price_points", "stock_qty",
+        "max_per_student", "badge", "image_url", "active", "visibility", "sort_order",
+      ],
+    },
+    {
+      name: "ShopWallets",
+      title: "Point Market Wallets",
+      description: "학생별 쇼핑 전용 예산을 관리합니다. 기존 누적 포인트와는 독립적입니다.",
+      headers: ["student_id", "budget_points", "active", "memo", "updated_at"],
+    },
+    {
+      name: "ShopOrders",
+      title: "Point Market Orders",
+      description: "포인트 마켓 주문 상품별 기록입니다.",
+      headers: [
+        "order_item_id", "order_id", "student_id", "product_id", "product_name_snapshot",
+        "quantity", "unit_price_points", "total_points", "status", "created_at", "fulfilled_at", "memo",
+      ],
+    },
+  ];
+
+  sheets.forEach((definition) => ensureShopSheet_(definition));
+  requestCache_ = {};
+  const settingsAdded = ensureShopSettings_();
+  const productsAdded = seedShopProducts_();
+  const walletAdded = seedShopTestWallet_();
+  SpreadsheetApp.flush();
+
+  const result = {
+    configured: true,
+    sheets: sheets.map((definition) => definition.name),
+    settingsAdded,
+    productsAdded,
+    walletAdded,
+  };
+  Logger.log(JSON.stringify(result, null, 2));
+  return result;
+}
+
+function snapshotShopWalletsFromCurrentPoints() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(30000)) {
+    throw appError_("SHOP_BUSY", "Shop wallet snapshot is already running.");
+  }
+
+  try {
+    requestCache_ = {};
+    const existingOrders = shopOrders_().filter((order) => order.status !== "cancelled");
+    if (existingOrders.length) {
+      throw appError_(
+        "SHOP_ORDERS_EXIST",
+        "Existing shop orders were found. Wallet budgets were not changed. Cancel or archive the test orders before taking a final snapshot."
+      );
+    }
+
+    const now = nowString_();
+    let inserted = 0;
+    let updated = 0;
+    activeStudentRows_().forEach((studentRow) => {
+      const studentId = rowText_(studentRow, "student_id");
+      const fields = {
+        budget_points: totalPoints_(studentRow.record),
+        active: "Y",
+        memo: `최종 포인트 스냅샷 ${now}`,
+        updated_at: now,
+      };
+      const walletRow = findRowByField_("ShopWallets", "student_id", studentId);
+      if (walletRow) {
+        setRecordFields_("ShopWallets", walletRow.rowNumber, fields);
+        updated += 1;
+      } else {
+        appendRecord_("ShopWallets", { student_id: studentId, ...fields });
+        inserted += 1;
+      }
+    });
+    SpreadsheetApp.flush();
+    const result = { snapshotted: true, inserted, updated, completedAt: now };
+    Logger.log(JSON.stringify(result, null, 2));
+    return result;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function ensureShopSheet_(definition) {
+  let sheet = ss_().getSheetByName(definition.name);
+  if (!sheet) {
+    sheet = ss_().insertSheet(definition.name);
+  }
+  if (sheet.getMaxColumns() < definition.headers.length) {
+    sheet.insertColumnsAfter(sheet.getMaxColumns(), definition.headers.length - sheet.getMaxColumns());
+  }
+
+  if (!text_(sheet.getRange(1, 1).getDisplayValue())) {
+    sheet.getRange(1, 1).setValue(definition.title);
+  }
+  if (!text_(sheet.getRange(2, 1).getDisplayValue())) {
+    sheet.getRange(2, 1).setValue(definition.description);
+  }
+
+  const lastColumn = Math.max(sheet.getLastColumn(), definition.headers.length);
+  const existingHeaders = sheet.getRange(HEADER_ROW, 1, 1, lastColumn).getDisplayValues()[0].map(text_);
+  if (!existingHeaders.some(Boolean)) {
+    sheet.getRange(HEADER_ROW, 1, 1, definition.headers.length).setValues([definition.headers]);
+  } else {
+    const missing = definition.headers.filter((header) => existingHeaders.indexOf(header) === -1);
+    if (missing.length) {
+      const firstEmptyColumn = existingHeaders.reduce((last, header, index) => header ? index + 2 : last, 1);
+      if (sheet.getMaxColumns() < firstEmptyColumn + missing.length - 1) {
+        sheet.insertColumnsAfter(sheet.getMaxColumns(), firstEmptyColumn + missing.length - 1 - sheet.getMaxColumns());
+      }
+      sheet.getRange(HEADER_ROW, firstEmptyColumn, 1, missing.length).setValues([missing]);
+    }
+  }
+
+  sheet.setFrozenRows(HEADER_ROW);
+  sheet.getRange(HEADER_ROW, 1, 1, Math.max(sheet.getLastColumn(), definition.headers.length))
+    .setFontWeight("bold")
+    .setBackground("#e9f7f2");
+}
+
+function ensureShopSettings_() {
+  const definitions = [
+    ["shop_mode", "test", "쇼핑몰 공개 모드: off / test / all"],
+    ["shop_test_student_id", "S16", "테스트 모드에서 접근 가능한 학생 ID"],
+    ["shop_open", "Y", "포인트 마켓 구매 가능 여부"],
+    ["shop_title", SHOP_DEFAULT_TITLE, "쇼핑몰 표시 이름"],
+  ];
+  let added = 0;
+  definitions.forEach(([key, value, description]) => {
+    if (!findRowByField_("Settings", "key", key)) {
+      appendRecord_("Settings", { key, value, description });
+      added += 1;
+    }
+  });
+  return added;
+}
+
+function seedShopProducts_() {
+  if (table_("ShopProducts").rows.length) return 0;
+  const products = [
+    ["TEST01", "간식", "TEST ITEM 01", "상품 표시와 일반 구매를 확인하는 테스트 상품입니다.", 100, 8, 0, "NEW", "", "Y", "test", 10],
+    ["TEST02", "문구", "TEST ITEM 02", "1인 구매 제한을 확인하는 테스트 상품입니다.", 180, 5, 1, "", "", "Y", "test", 20],
+    ["TEST03", "랜덤", "TEST ITEM 03", "재고가 한 개일 때 주문 처리를 확인합니다.", 250, 1, 1, "LIMITED", "", "Y", "test", 30],
+    ["TEST04", "리미티드", "TEST ITEM 04", "품절 상태 표시를 확인하는 테스트 상품입니다.", 300, 0, 1, "SOLD OUT", "", "Y", "test", 40],
+    ["TEST05", "간식", "TEST ITEM 05", "낮은 포인트 가격 정렬을 확인합니다.", 50, 20, 4, "BEST", "", "Y", "test", 50],
+    ["TEST06", "문구", "TEST ITEM 06 LONG NAME", "긴 상품명과 잔액 부족 상태를 확인하는 고가 테스트 상품입니다.", 1200, 3, 1, "", "", "Y", "test", 60],
+  ];
+  products.forEach((values) => appendRecord_("ShopProducts", {
+    product_id: values[0],
+    category: values[1],
+    name: values[2],
+    description: values[3],
+    price_points: values[4],
+    stock_qty: values[5],
+    max_per_student: values[6],
+    badge: values[7],
+    image_url: values[8],
+    active: values[9],
+    visibility: values[10],
+    sort_order: values[11],
+  }));
+  return products.length;
+}
+
+function seedShopTestWallet_() {
+  if (findRowByField_("ShopWallets", "student_id", "S16")) return 0;
+  appendRecord_("ShopWallets", {
+    student_id: "S16",
+    budget_points: 1000,
+    active: "Y",
+    memo: "쇼핑몰 개발 테스트용",
+    updated_at: nowString_(),
+  });
+  return 1;
+}
+
+function checkScheduledNotifications() {
+  requestCache_ = {};
+  const result = {
+    gallery: checkGalleryFolderNotifications_(),
+    avatarUnlocks: checkAvatarUnlockNotifications_(),
+    checkedAt: nowString_(),
+  };
+  Logger.log(JSON.stringify(result, null, 2));
+  return result;
 }
 
 function handleRequest_(e, method) {
@@ -59,6 +316,12 @@ function route_(action, req, method) {
       return getStudentHome_(req);
     case "getTeacherDashboard":
       return getTeacherDashboard_(req);
+    case "getGallery":
+      return getGallery_(req);
+    case "getShopData":
+      return getShopData_(req);
+    case "placeShopOrder":
+      return placeShopOrder_(req);
     case "updateAvatar":
       return updateAvatar_(req);
     case "submitSurveyResponse":
@@ -117,7 +380,19 @@ function getPublicData_() {
     settings: publicSettings_(),
     students: activeStudentRows_().map((row) => publicStudent_(row.record)),
     classGoal: classGoal_(),
+    pushConfig: publicPushConfig_(),
   };
+}
+
+function getGallery_(req) {
+  const session = requireSession_(req.token);
+  if (session.type === "student") {
+    const row = findStudentRowById_(session.subjectId);
+    if (!row || !isTruthy_(row.record.active)) {
+      throw appError_("STUDENT_SESSION_INVALID", "Student session is no longer valid.");
+    }
+  }
+  return galleryData_();
 }
 
 function studentLogin_(req) {
@@ -173,6 +448,276 @@ function getTeacherDashboard_(req) {
   return teacherPayload_();
 }
 
+function getShopData_(req) {
+  const auth = requireStudent_(req.token);
+  requireShopAccess_(auth.studentId, false);
+  return shopDataForStudent_(auth.studentId);
+}
+
+function placeShopOrder_(req) {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(30000)) {
+    throw appError_("SHOP_BUSY", "다른 주문을 처리하고 있어요. 잠시 후 다시 시도해 주세요.");
+  }
+
+  try {
+    requestCache_ = {};
+    const auth = requireStudent_(req.token);
+    requireShopAccess_(auth.studentId, true);
+    return placeShopOrderLocked_(auth.studentId, req);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function placeShopOrderLocked_(studentId, req) {
+  const rawItems = Array.isArray(req.items) ? req.items : [];
+  if (!rawItems.length) {
+    throw appError_("SHOP_CART_EMPTY", "장바구니에 상품을 먼저 담아 주세요.");
+  }
+
+  const quantities = Object.create(null);
+  rawItems.forEach((item) => {
+    const productId = text_(item && (item.productId || item.product_id));
+    const quantity = Number(item && item.quantity);
+    if (!productId || !Number.isSafeInteger(quantity) || quantity <= 0) {
+      throw appError_("SHOP_INVALID_QUANTITY", "상품 수량을 다시 확인해 주세요.");
+    }
+    quantities[productId] = (quantities[productId] || 0) + quantity;
+    if (!Number.isSafeInteger(quantities[productId])) {
+      throw appError_("SHOP_INVALID_QUANTITY", "상품 수량을 다시 확인해 주세요.");
+    }
+  });
+
+  const access = requireShopAccess_(studentId, true);
+  const mode = access.testMode ? "test" : "all";
+  const products = shopProducts_();
+  const productById = Object.create(null);
+  products.forEach((product) => {
+    productById[product.productId] = product;
+  });
+  const orders = shopOrders_();
+  const activeOrders = orders.filter((order) => order.status !== "cancelled");
+  const walletRow = shopWalletRow_(studentId);
+  if (!walletRow || !walletRow.active) {
+    throw appError_("SHOP_WALLET_MISSING", "쇼핑 포인트가 아직 설정되지 않았습니다.");
+  }
+
+  const checkoutId = text_(req.checkoutId || req.checkout_id).slice(0, 80);
+  const checkoutMemo = checkoutId ? `checkout:${checkoutId}` : "";
+  if (checkoutMemo) {
+    const previous = orders.find((order) => order.studentId === studentId && order.memo === checkoutMemo);
+    if (previous) {
+      return shopDataForStudent_(studentId);
+    }
+  }
+
+  const validated = [];
+  let checkoutTotal = 0;
+  Object.keys(quantities).forEach((productId) => {
+    const product = productById[productId];
+    if (!product || !product.active || !shopProductVisibleInMode_(product, mode)) {
+      throw appError_("SHOP_PRODUCT_UNAVAILABLE", "현재 구매할 수 없는 상품이 포함되어 있어요.");
+    }
+
+    const quantity = quantities[productId];
+    const soldQty = activeOrders
+      .filter((order) => order.productId === productId)
+      .reduce((sum, order) => sum + order.quantity, 0);
+    const purchasedQty = activeOrders
+      .filter((order) => order.studentId === studentId && order.productId === productId)
+      .reduce((sum, order) => sum + order.quantity, 0);
+    const remainingStock = product.stockQty - soldQty;
+    if (quantity > remainingStock) {
+      throw appError_("SHOP_OUT_OF_STOCK", "앗, 방금 재고가 부족해졌어요. 장바구니를 다시 확인해 주세요.");
+    }
+    if (product.maxPerStudent > 0 && purchasedQty + quantity > product.maxPerStudent) {
+      throw appError_(
+        "SHOP_LIMIT_EXCEEDED",
+        `이 상품은 1인당 최대 ${product.maxPerStudent}개까지 구매할 수 있어요.`
+      );
+    }
+
+    const totalPoints = product.pricePoints * quantity;
+    checkoutTotal += totalPoints;
+    if (!Number.isSafeInteger(checkoutTotal) || checkoutTotal < 0) {
+      throw appError_("SHOP_PRODUCT_UNAVAILABLE", "상품 포인트 설정을 확인해 주세요.");
+    }
+    validated.push({ product, quantity, totalPoints });
+  });
+
+  const spentPoints = activeOrders
+    .filter((order) => order.studentId === studentId)
+    .reduce((sum, order) => sum + order.totalPoints, 0);
+  const remainingPoints = walletRow.budgetPoints - spentPoints;
+  if (checkoutTotal > remainingPoints) {
+    throw appError_("SHOP_INSUFFICIENT_POINTS", "쇼핑 포인트가 부족해요.");
+  }
+
+  const createdAt = nowString_();
+  const orderId = `SO-${Utilities.formatDate(new Date(), timezone_(), "yyyyMMddHHmmss")}-${Utilities.getUuid().slice(0, 8)}`;
+  const orderRecords = validated.map(({ product, quantity, totalPoints }) => ({
+    order_item_id: `SOI-${Utilities.getUuid()}`,
+    order_id: orderId,
+    student_id: studentId,
+    product_id: product.productId,
+    product_name_snapshot: product.name,
+    quantity,
+    unit_price_points: product.pricePoints,
+    total_points: totalPoints,
+    status: "ordered",
+    created_at: createdAt,
+    fulfilled_at: "",
+    memo: checkoutMemo,
+  }));
+
+  const orderTable = table_("ShopOrders");
+  const rowValues = orderRecords.map((record) => orderTable.headers.map((header) => (
+    Object.prototype.hasOwnProperty.call(record, header) ? record[header] : ""
+  )));
+  const nextRow = Math.max(orderTable.sheet.getLastRow() + 1, FIRST_DATA_ROW);
+  orderTable.sheet.getRange(nextRow, 1, rowValues.length, orderTable.headers.length).setValues(rowValues);
+  SpreadsheetApp.flush();
+  requestCache_ = {};
+  return shopDataForStudent_(studentId);
+}
+
+function shopAccessForStudent_(studentId) {
+  const settings = settings_();
+  const mode = ["off", "test", "all"].includes(text_(settings.shop_mode).toLowerCase())
+    ? text_(settings.shop_mode).toLowerCase()
+    : "off";
+  const testerId = text_(settings.shop_test_student_id);
+  const visible = mode === "all" || (mode === "test" && text_(studentId) === testerId);
+  return {
+    visible,
+    open: visible && isTruthy_(settings.shop_open),
+    title: text_(settings.shop_title || SHOP_DEFAULT_TITLE),
+    testMode: visible && mode === "test",
+  };
+}
+
+function requireShopAccess_(studentId, requireOpen) {
+  const access = shopAccessForStudent_(studentId);
+  if (!access.visible) {
+    throw appError_("SHOP_NOT_AVAILABLE", "현재 이용할 수 없는 메뉴입니다.");
+  }
+  if (requireOpen && !access.open) {
+    throw appError_("SHOP_CLOSED", "현재 포인트 마켓은 구매 시간이 아닙니다.");
+  }
+  return access;
+}
+
+function shopProductVisibleInMode_(product, mode) {
+  const visibility = text_(product.visibility).toLowerCase();
+  if (mode === "test") {
+    return visibility === "test" || visibility === "all";
+  }
+  return mode === "all" && visibility === "all";
+}
+
+function shopProducts_() {
+  return table_("ShopProducts").rows.map((row) => ({
+    productId: rowText_(row, "product_id"),
+    category: text_(row.record.category),
+    name: text_(row.record.name),
+    description: text_(row.record.description),
+    pricePoints: Math.max(0, Math.floor(toNumber_(row.record.price_points))),
+    stockQty: Math.max(0, Math.floor(toNumber_(row.record.stock_qty))),
+    maxPerStudent: Math.max(0, Math.floor(toNumber_(row.record.max_per_student))),
+    badge: text_(row.record.badge),
+    imageUrl: text_(row.record.image_url),
+    active: isTruthy_(row.record.active),
+    visibility: text_(row.record.visibility).toLowerCase(),
+    sortOrder: toNumber_(row.record.sort_order),
+  }));
+}
+
+function shopOrders_() {
+  return table_("ShopOrders").rows.map((row) => ({
+    orderItemId: rowText_(row, "order_item_id"),
+    orderId: rowText_(row, "order_id"),
+    studentId: rowText_(row, "student_id"),
+    productId: rowText_(row, "product_id"),
+    productName: text_(row.record.product_name_snapshot),
+    quantity: Math.max(0, Math.floor(toNumber_(row.record.quantity))),
+    unitPricePoints: Math.max(0, Math.floor(toNumber_(row.record.unit_price_points))),
+    totalPoints: Math.max(0, Math.floor(toNumber_(row.record.total_points))),
+    status: text_(row.record.status || "ordered").toLowerCase(),
+    createdAt: displayDate_(row.record.created_at),
+    fulfilledAt: displayDate_(row.record.fulfilled_at),
+    memo: text_(row.record.memo),
+  }));
+}
+
+function shopWalletRow_(studentId) {
+  const row = findRowByField_("ShopWallets", "student_id", studentId);
+  if (!row) return null;
+  return {
+    studentId: rowText_(row, "student_id"),
+    budgetPoints: Math.max(0, Math.floor(toNumber_(row.record.budget_points))),
+    active: isTruthy_(row.record.active),
+    updatedAt: displayDate_(row.record.updated_at),
+  };
+}
+
+function shopDataForStudent_(studentId) {
+  const access = requireShopAccess_(studentId, false);
+  const mode = access.testMode ? "test" : "all";
+  const orders = shopOrders_();
+  const activeOrders = orders.filter((order) => order.status !== "cancelled");
+  const studentOrders = orders
+    .filter((order) => order.studentId === studentId)
+    .sort((a, b) => compareDesc_(a.createdAt, b.createdAt));
+  const spentPoints = activeOrders
+    .filter((order) => order.studentId === studentId)
+    .reduce((sum, order) => sum + order.totalPoints, 0);
+  const walletRow = shopWalletRow_(studentId);
+  const wallet = walletRow && walletRow.active
+    ? {
+        budgetPoints: walletRow.budgetPoints,
+        spentPoints,
+        remainingPoints: walletRow.budgetPoints - spentPoints,
+        updatedAt: walletRow.updatedAt,
+      }
+    : null;
+
+  const products = shopProducts_()
+    .filter((product) => product.active && shopProductVisibleInMode_(product, mode))
+    .map((product) => {
+      const soldQty = activeOrders
+        .filter((order) => order.productId === product.productId)
+        .reduce((sum, order) => sum + order.quantity, 0);
+      const purchasedQty = activeOrders
+        .filter((order) => order.studentId === studentId && order.productId === product.productId)
+        .reduce((sum, order) => sum + order.quantity, 0);
+      return {
+        ...product,
+        remainingStock: Math.max(product.stockQty - soldQty, 0),
+        purchasedQty,
+      };
+    })
+    .sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name));
+
+  return {
+    access,
+    wallet,
+    products,
+    orders: studentOrders.map((order) => ({
+      orderItemId: order.orderItemId,
+      orderId: order.orderId,
+      productId: order.productId,
+      productName: order.productName,
+      quantity: order.quantity,
+      unitPricePoints: order.unitPricePoints,
+      totalPoints: order.totalPoints,
+      status: order.status,
+      createdAt: order.createdAt,
+      fulfilledAt: order.fulfilledAt,
+    })),
+  };
+}
+
 function updateAvatar_(req) {
   const auth = requireStudent_(req.token);
   const studentRow = auth.row;
@@ -196,6 +741,18 @@ function updateAvatar_(req) {
 }
 
 function submitSurveyResponse_(req) {
+  const lock = LockService.getDocumentLock();
+  if (!lock.tryLock(10000)) {
+    throw appError_("REQUEST_BUSY", "Another survey response is being saved. Please try again.");
+  }
+  try {
+    return submitSurveyResponseLocked_(req);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function submitSurveyResponseLocked_(req) {
   const auth = requireStudent_(req.token);
   const studentId = auth.studentId;
   const surveyId = text_(req.surveyId || req.survey_id);
@@ -212,11 +769,7 @@ function submitSurveyResponse_(req) {
   }
 
   const type = text_(surveyRow.record.type).toLowerCase() === "text" ? "text" : "choice";
-  const allowEdit = isTruthy_(surveyRow.record.allow_edit);
-  const existing = findSurveyResponse_(surveyId, studentId);
-  if (existing && !allowEdit) {
-    throw appError_("RESPONSE_LOCKED", "This survey response cannot be edited.");
-  }
+  const existing = type === "choice" ? findSurveyResponse_(surveyId, studentId) : null;
 
   let optionId = "";
   let textResponse = "";
@@ -275,6 +828,8 @@ function addNotice_(req) {
     throw appError_("TARGET_STUDENT_REQUIRED", "Private notice requires a valid target student.");
   }
 
+  const isActive = req.isActive === undefined && req.is_active === undefined ? true : isTruthy_(req.isActive || req.is_active);
+
   appendRecord_("Notices", {
     notice_id: nextId_("N"),
     scope,
@@ -283,11 +838,16 @@ function addNotice_(req) {
     body,
     publish_at: text_(req.publishAt || req.publish_at) || nowString_(),
     expires_at: text_(req.expiresAt || req.expires_at),
-    is_active: req.isActive === undefined && req.is_active === undefined ? true : isTruthy_(req.isActive || req.is_active),
+    is_active: isActive,
     created_by: "teacher",
   });
 
   SpreadsheetApp.flush();
+  if (isActive) {
+    const recipientIds = scope === "private" ? [targetStudentId] : activeStudentIds_();
+    const pushBody = scope === "private" ? "앱에서 개인 공지를 확인해 주세요." : `${title} 공지를 확인해 주세요.`;
+    sendPushSafely_(recipientIds, "새 공지가 등록되었어요", pushBody, { type: "notice", scope });
+  }
   return teacherPayload_();
 }
 
@@ -295,7 +855,8 @@ function addPoints_(req) {
   requireTeacher_(req.token);
 
   const studentId = text_(req.studentId || req.student_id);
-  if (!findStudentRowById_(studentId)) {
+  const studentRow = findStudentRowById_(studentId);
+  if (!studentRow) {
     throw appError_("STUDENT_NOT_FOUND", "Student was not found.");
   }
 
@@ -304,6 +865,9 @@ function addPoints_(req) {
   if (!reason || amount === 0) {
     throw appError_("POINT_LOG_REQUIRED", "Point reason and non-zero amount are required.");
   }
+
+  const pointsBefore = totalPoints_(studentRow.record);
+  ensureAvatarUnlockBaseline_(studentId, pointsBefore);
 
   appendRecord_("PointLogs", {
     log_id: nextId_("P"),
@@ -317,6 +881,9 @@ function addPoints_(req) {
   });
 
   SpreadsheetApp.flush();
+  const pointsAfter = totalPoints_(studentRow.record);
+  sendPushSafely_([studentId], "포인트가 업데이트되었어요", "앱에서 새로운 포인트 내역을 확인해 보세요.", { type: "points" });
+  notifyEligibleAvatarUnlocks_(studentId, pointsAfter);
   return teacherPayload_();
 }
 
@@ -348,11 +915,12 @@ function createSurvey_(req) {
   }
 
   const surveyId = nextId_("SV");
+  const status = text_(req.status || "open").toLowerCase();
   appendRecord_("Surveys", {
     survey_id: surveyId,
     type,
     question,
-    status: text_(req.status || "open").toLowerCase(),
+    status,
     opens_at: text_(req.opensAt || req.opens_at) || nowString_(),
     closes_at: text_(req.closesAt || req.closes_at),
     allow_edit: req.allowEdit === undefined && req.allow_edit === undefined ? true : isTruthy_(req.allowEdit || req.allow_edit),
@@ -377,12 +945,18 @@ function createSurvey_(req) {
   }
 
   SpreadsheetApp.flush();
+  if (status === "open") {
+    const heading = type === "choice" ? "새 투표가 열렸어요" : "새 설문이 열렸어요";
+    sendPushSafely_(activeStudentIds_(), heading, "앱에서 질문을 확인하고 참여해 주세요.", { type: "survey", surveyId });
+  }
   return teacherPayload_();
 }
 
 function updateClassGoal_(req) {
   requireTeacher_(req.token);
 
+  const mode = text_(req.mode || "").toLowerCase();
+  const startNewGoal = mode === "new" || isTruthy_(req.startNewGoal || req.start_new_goal);
   const goalId = text_(req.goalId || req.goal_id || "G001");
   const title = text_(req.title);
   const targetPoints = toNumber_(req.targetPoints || req.target_points);
@@ -397,8 +971,12 @@ function updateClassGoal_(req) {
     throw appError_("CLASS_GOAL_REQUIRED", "Class goal title and target points are required.");
   }
 
+  if (startNewGoal) {
+    closeOpenClassGoals_();
+  }
+
   const fields = {
-    goal_id: goalId,
+    goal_id: startNewGoal ? nextId_("G") : goalId,
     title,
     target_points: targetPoints,
     reward_name: rewardName,
@@ -413,10 +991,11 @@ function updateClassGoal_(req) {
     fields.memo = text_(req.memo);
   }
 
-  const existing = findRowByField_("ClassGoals", "goal_id", goalId);
+  const existing = startNewGoal ? null : findRowByField_("ClassGoals", "goal_id", goalId);
   if (existing) {
     setRecordFields_("ClassGoals", existing.rowNumber, fields);
   } else {
+    fields.created_at = nowString_();
     if (!hasCurrentPoints) {
       fields.current_points = "";
     }
@@ -428,6 +1007,21 @@ function updateClassGoal_(req) {
 
   SpreadsheetApp.flush();
   return teacherPayload_();
+}
+
+function closeOpenClassGoals_() {
+  const currentPoints = totalClassPoints_();
+  table_("ClassGoals").rows.forEach((row) => {
+    const status = text_(row.record.status || "open").toLowerCase();
+    if (isTruthy_(row.record.active) && status !== "closed") {
+      setRecordFields_("ClassGoals", row.rowNumber, {
+        current_points: text_(row.record.current_points) ? toNumber_(row.record.current_points) : currentPoints,
+        status: "closed",
+        active: false,
+        updated_at: nowString_(),
+      });
+    }
+  });
 }
 
 function logout_(req) {
@@ -455,6 +1049,8 @@ function studentPayload_(studentId) {
     classGoal: classGoal_(),
     avatarItems: avatarItems_(),
     rewards: rewards_(),
+    shopAccess: shopAccessForStudent_(studentId),
+    pushConfig: studentPushConfig_(studentId),
   };
 }
 
@@ -469,8 +1065,10 @@ function teacherPayload_() {
     surveyOptions: surveyOptions_(),
     surveyResponses: surveyResponses_(),
     classGoal: classGoal_(),
+    classGoalHistory: classGoalHistory_(),
     avatarItems: avatarItems_(),
     rewards: rewards_(),
+    pushConfig: publicPushConfig_(),
   };
 }
 
@@ -491,6 +1089,7 @@ function notices_(activeOnly) {
       noticeId: rowText_(row, "notice_id"),
       scope: text_(row.record.scope),
       targetStudentId: text_(row.record.target_student_id),
+      targetStudentName: rowText_(row, "target_student_id") ? studentNameById_(rowText_(row, "target_student_id")) : "",
       title: text_(row.record.title),
       body: text_(row.record.body),
       publishAt: displayDate_(row.record.publish_at),
@@ -510,6 +1109,7 @@ function pointHistoryForStudent_(studentId) {
 
 function pointLogs_() {
   return table_("PointLogs").rows.map((row) => ({
+    rowNumber: row.rowNumber,
     logId: rowText_(row, "log_id"),
     studentId: rowText_(row, "student_id"),
     reason: text_(row.record.reason),
@@ -518,7 +1118,7 @@ function pointLogs_() {
     createdAt: displayDate_(row.record.created_at),
     createdBy: text_(row.record.created_by),
     memo: text_(row.record.memo),
-  }));
+  })).sort((a, b) => compareDesc_(a.createdAt, b.createdAt) || toNumber_(b.rowNumber) - toNumber_(a.rowNumber));
 }
 
 function pointRules_() {
@@ -563,7 +1163,7 @@ function surveysForStudent_(studentId) {
         }));
         payload.selectedOptionId = myResponse ? myResponse.optionId : "";
       } else {
-        payload.textResponse = myResponse ? myResponse.textResponse : "";
+        payload.myResponseCount = surveyResponses.filter((response) => response.studentId === studentId).length;
       }
       return payload;
     })
@@ -625,7 +1225,8 @@ function surveyOptions_() {
 }
 
 function surveyResponses_() {
-  return table_("SurveyResponses").rows.map((row) => ({
+  const responses = table_("SurveyResponses").rows.map((row) => ({
+    rowNumber: row.rowNumber,
     responseId: rowText_(row, "response_id"),
     surveyId: rowText_(row, "survey_id"),
     studentId: rowText_(row, "student_id"),
@@ -634,6 +1235,51 @@ function surveyResponses_() {
     submittedAt: displayDate_(row.record.submitted_at),
     updatedAt: displayDate_(row.record.updated_at),
   }));
+  return latestChoiceResponsesAndAllTextResponses_(responses);
+}
+
+function latestChoiceResponsesAndAllTextResponses_(responses) {
+  const surveyTypes = surveyTypeById_();
+  const latestChoiceByStudent = {};
+  const textResponses = [];
+  responses.forEach((response) => {
+    if (!response.surveyId || !response.studentId) return;
+    const type = surveyTypes[response.surveyId] || (response.textResponse ? "text" : "choice");
+    if (type === "text") {
+      textResponses.push(response);
+      return;
+    }
+    const key = `${response.surveyId}::${response.studentId}`;
+    const existing = latestChoiceByStudent[key];
+    if (!existing || compareSurveyResponseRecency_(response, existing) > 0) {
+      latestChoiceByStudent[key] = response;
+    }
+  });
+  return textResponses.concat(Object.keys(latestChoiceByStudent).map((key) => latestChoiceByStudent[key]));
+}
+
+function surveyTypeById_() {
+  const types = {};
+  table_("Surveys").rows.forEach((row) => {
+    const surveyId = rowText_(row, "survey_id");
+    if (!surveyId) return;
+    types[surveyId] = text_(row.record.type).toLowerCase() === "text" ? "text" : "choice";
+  });
+  return types;
+}
+
+function compareSurveyResponseRecency_(a, b) {
+  const timeA = surveyResponseTime_(a);
+  const timeB = surveyResponseTime_(b);
+  if (timeA !== timeB) {
+    return timeA - timeB;
+  }
+  return toNumber_(a.rowNumber) - toNumber_(b.rowNumber);
+}
+
+function surveyResponseTime_(response) {
+  const date = parseDate_(response.updatedAt || response.submittedAt);
+  return date ? date.getTime() : 0;
 }
 
 function avatarItems_() {
@@ -691,6 +1337,37 @@ function classGoal_() {
   };
 }
 
+function classGoalHistory_() {
+  return table_("ClassGoals").rows
+    .map((row) => classGoalFromRow_(row))
+    .filter((goal) => goal.title || goal.targetPoints)
+    .sort((a, b) => compareDesc_(a.updatedAt, b.updatedAt) || compareDesc_(a.createdAt, b.createdAt));
+}
+
+function classGoalFromRow_(row) {
+  const targetPoints = toNumber_(row.record.target_points);
+  const currentPoints = text_(row.record.current_points)
+    ? toNumber_(row.record.current_points)
+    : totalClassPoints_();
+  const progress = targetPoints ? Math.round((currentPoints / targetPoints) * 100) : 0;
+  const status = text_(row.record.status || "open");
+  const active = isTruthy_(row.record.active);
+  return {
+    goalId: rowText_(row, "goal_id"),
+    title: text_(row.record.title),
+    targetPoints,
+    currentPoints,
+    progress: Math.max(0, Math.min(progress, 100)),
+    remainingPoints: Math.max(targetPoints - currentPoints, 0),
+    rewardName: text_(row.record.reward_name),
+    status,
+    active,
+    updatedAt: displayDate_(row.record.updated_at),
+    createdAt: displayDate_(row.record.created_at),
+    memo: text_(row.record.memo),
+  };
+}
+
 function totalClassPoints_() {
   return activeStudentRows_().reduce((sum, row) => sum + totalPoints_(row.record), 0);
 }
@@ -739,6 +1416,337 @@ function publicStudent_(record) {
     number: toNumber_(record.number),
     name: text_(record.name),
   };
+}
+
+function galleryData_() {
+  const rootFolderId = galleryRootFolderId_();
+  const warning = galleryWarning_();
+  if (!rootFolderId) {
+    return {
+      warning,
+      albums: [],
+      updatedAt: nowString_(),
+      message: "Gallery folder is not configured.",
+    };
+  }
+
+  const cacheKey = `gallery:v4:${rootFolderId}`;
+  const cached = CacheService.getScriptCache().get(cacheKey);
+  if (cached) {
+    return JSON.parse(cached);
+  }
+
+  const root = DriveApp.getFolderById(rootFolderId);
+  const albums = [];
+  const folders = root.getFolders();
+  while (folders.hasNext()) {
+    const folder = folders.next();
+    const photos = galleryPhotosInFolder_(folder);
+    const folderUpdatedAt = folder.getLastUpdated();
+    const latestPhotoUpdatedAt = photos.reduce((latest, photo) => Math.max(latest, photo.updatedTimestamp || 0), 0);
+    const updatedTimestamp = Math.max(folderUpdatedAt.getTime(), latestPhotoUpdatedAt);
+    albums.push({
+      albumId: folder.getId(),
+      title: folder.getName(),
+      photoCount: photos.length,
+      coverUrl: photos.length ? photos[0].thumbnailUrl : "",
+      updatedAt: displayDate_(new Date(updatedTimestamp)),
+      updatedTimestamp,
+      photos,
+    });
+  }
+
+  albums.sort((a, b) => b.updatedTimestamp - a.updatedTimestamp || a.title.localeCompare(b.title, "ko"));
+  const data = {
+    warning,
+    rootFolderId,
+    rootFolderName: root.getName(),
+    albums,
+    updatedAt: nowString_(),
+    cacheSeconds: GALLERY_CACHE_SECONDS,
+  };
+
+  try {
+    const payload = JSON.stringify(data);
+    if (payload.length < 95000) {
+      CacheService.getScriptCache().put(cacheKey, payload, GALLERY_CACHE_SECONDS);
+    }
+  } catch (error) {
+    // Gallery still works without cache.
+  }
+  return data;
+}
+
+function publicPushConfig_() {
+  const config = privatePushConfig_();
+  return {
+    enabled: Boolean(config.appId && config.apiKey),
+    appId: config.appId,
+  };
+}
+
+function studentPushConfig_(studentId) {
+  const config = publicPushConfig_();
+  return {
+    enabled: config.enabled,
+    appId: config.appId,
+    externalId: config.enabled ? pushExternalId_(studentId) : "",
+  };
+}
+
+function privatePushConfig_() {
+  const props = PropertiesService.getScriptProperties();
+  return {
+    appId: text_(props.getProperty(PUSH_APP_ID_PROPERTY)),
+    apiKey: text_(props.getProperty(PUSH_API_KEY_PROPERTY)),
+    appUrl: text_(props.getProperty(PUSH_APP_URL_PROPERTY)),
+  };
+}
+
+function pushIdentitySecret_() {
+  const props = PropertiesService.getScriptProperties();
+  let secret = text_(props.getProperty(PUSH_IDENTITY_SECRET_PROPERTY));
+  if (!secret) {
+    secret = `${Utilities.getUuid()}${Utilities.getUuid()}`.replace(/-/g, "");
+    props.setProperty(PUSH_IDENTITY_SECRET_PROPERTY, secret);
+  }
+  return secret;
+}
+
+function pushExternalId_(studentId) {
+  const signature = Utilities.computeHmacSha256Signature(text_(studentId), pushIdentitySecret_());
+  return `student-${Utilities.base64EncodeWebSafe(signature).replace(/=+$/g, "")}`;
+}
+
+function activeStudentIds_() {
+  return activeStudentRows_().map((row) => rowText_(row, "student_id")).filter(Boolean);
+}
+
+function sendPushSafely_(studentIds, heading, body, data) {
+  try {
+    return sendPushNotification_(studentIds, heading, body, data);
+  } catch (error) {
+    console.error(`Push notification failed: ${error.message || error}`);
+    return false;
+  }
+}
+
+function sendPushNotification_(studentIds, heading, body, data) {
+  const config = privatePushConfig_();
+  if (!config.appId || !config.apiKey) return false;
+
+  const externalIds = Array.from(new Set((studentIds || []).map((studentId) => text_(studentId)).filter(Boolean)))
+    .map((studentId) => pushExternalId_(studentId));
+  if (!externalIds.length) return false;
+
+  const payload = {
+    app_id: config.appId,
+    include_aliases: { external_id: externalIds },
+    target_channel: "push",
+    headings: { en: text_(heading), ko: text_(heading) },
+    contents: { en: text_(body), ko: text_(body) },
+    data: data || {},
+  };
+  if (/^https:\/\//i.test(config.appUrl)) {
+    payload.url = config.appUrl;
+  }
+
+  const response = UrlFetchApp.fetch(ONESIGNAL_API_URL, {
+    method: "post",
+    contentType: "application/json",
+    headers: { Authorization: `Key ${config.apiKey}` },
+    payload: JSON.stringify(payload),
+    muteHttpExceptions: true,
+  });
+  const code = response.getResponseCode();
+  if (code < 200 || code >= 300) {
+    throw appError_("PUSH_SEND_FAILED", `OneSignal returned ${code}: ${response.getContentText().slice(0, 500)}`);
+  }
+  return true;
+}
+
+function avatarUnlockStateKey_(studentId) {
+  return `${AVATAR_UNLOCK_STATE_PREFIX}${text_(studentId)}`;
+}
+
+function avatarItemsUnlockedAt_(points) {
+  return avatarItems_().filter((item) => item.active && item.unlockPoints <= points);
+}
+
+function ensureAvatarUnlockBaseline_(studentId, points) {
+  if (!publicPushConfig_().enabled) return;
+  const props = PropertiesService.getScriptProperties();
+  const key = avatarUnlockStateKey_(studentId);
+  if (props.getProperty(key) !== null) return;
+  props.setProperty(key, JSON.stringify(avatarItemsUnlockedAt_(points).map((item) => item.itemId)));
+}
+
+function notifyEligibleAvatarUnlocks_(studentId, points) {
+  if (!publicPushConfig_().enabled) return [];
+  const props = PropertiesService.getScriptProperties();
+  const key = avatarUnlockStateKey_(studentId);
+  const raw = props.getProperty(key);
+  if (raw === null) {
+    ensureAvatarUnlockBaseline_(studentId, points);
+    return [];
+  }
+
+  let seenIds = [];
+  try {
+    seenIds = JSON.parse(raw) || [];
+  } catch (error) {
+    seenIds = [];
+  }
+  const seen = new Set(seenIds);
+  const unlocked = avatarItemsUnlockedAt_(points).filter((item) => item.itemId && !seen.has(item.itemId));
+  if (!unlocked.length) return [];
+
+  const body = unlocked.length === 1
+    ? `${unlocked[0].name} 아이템을 꾸미기 탭에서 확인해 보세요.`
+    : `새 아바타 아이템 ${unlocked.length}개를 꾸미기 탭에서 확인해 보세요.`;
+  const sent = sendPushSafely_([studentId], "새 아바타 아이템이 해금되었어요", body, { type: "avatar-unlock" });
+  if (!sent) return [];
+
+  unlocked.forEach((item) => seen.add(item.itemId));
+  props.setProperty(key, JSON.stringify(Array.from(seen)));
+  return unlocked;
+}
+
+function seedAvatarUnlockState_() {
+  activeStudentRows_().forEach((row) => {
+    const studentId = rowText_(row, "student_id");
+    ensureAvatarUnlockBaseline_(studentId, totalPoints_(row.record));
+  });
+}
+
+function checkAvatarUnlockNotifications_() {
+  let notifiedStudents = 0;
+  let unlockedItems = 0;
+  activeStudentRows_().forEach((row) => {
+    const unlocked = notifyEligibleAvatarUnlocks_(rowText_(row, "student_id"), totalPoints_(row.record));
+    if (unlocked.length) notifiedStudents += 1;
+    unlockedItems += unlocked.length;
+  });
+  return { notifiedStudents, unlockedItems };
+}
+
+function galleryFolderSnapshot_() {
+  const rootFolderId = galleryRootFolderId_();
+  if (!rootFolderId) return [];
+  const folders = DriveApp.getFolderById(rootFolderId).getFolders();
+  const snapshot = [];
+  while (folders.hasNext()) {
+    const folder = folders.next();
+    snapshot.push({ id: folder.getId(), title: folder.getName() });
+  }
+  return snapshot;
+}
+
+function seedGalleryFolderState_() {
+  const ids = galleryFolderSnapshot_().map((folder) => folder.id);
+  PropertiesService.getScriptProperties().setProperty(GALLERY_FOLDER_STATE_PROPERTY, JSON.stringify(ids));
+  return ids.length;
+}
+
+function checkGalleryFolderNotifications_() {
+  const props = PropertiesService.getScriptProperties();
+  const snapshot = galleryFolderSnapshot_();
+  const currentIds = snapshot.map((folder) => folder.id);
+  const raw = props.getProperty(GALLERY_FOLDER_STATE_PROPERTY);
+  if (raw === null) {
+    props.setProperty(GALLERY_FOLDER_STATE_PROPERTY, JSON.stringify(currentIds));
+    return { seeded: true, newFolderCount: 0 };
+  }
+
+  let knownIds = [];
+  try {
+    knownIds = JSON.parse(raw) || [];
+  } catch (error) {
+    knownIds = [];
+  }
+  const known = new Set(knownIds);
+  const newFolders = snapshot.filter((folder) => !known.has(folder.id));
+  if (!newFolders.length) {
+    props.setProperty(GALLERY_FOLDER_STATE_PROPERTY, JSON.stringify(currentIds));
+    return { seeded: false, newFolderCount: 0 };
+  }
+
+  const body = newFolders.length === 1
+    ? `${newFolders[0].title} 앨범을 갤러리에서 확인해 보세요.`
+    : `갤러리에 새 앨범 ${newFolders.length}개가 추가되었어요.`;
+  const sent = sendPushSafely_(activeStudentIds_(), "갤러리에 새 앨범이 생겼어요", body, { type: "gallery" });
+  if (sent) {
+    props.setProperty(GALLERY_FOLDER_STATE_PROPERTY, JSON.stringify(currentIds));
+    CacheService.getScriptCache().remove(`gallery:v4:${galleryRootFolderId_()}`);
+  }
+  return { seeded: false, newFolderCount: newFolders.length, sent };
+}
+
+function galleryPhotosInFolder_(folder) {
+  const photos = [];
+  const files = folder.getFiles();
+  while (files.hasNext()) {
+    const file = files.next();
+    if (!isGalleryMedia_(file)) continue;
+    const fileId = file.getId();
+    const mediaType = galleryMediaType_(file);
+    photos.push({
+      photoId: fileId,
+      title: galleryPhotoTitle_(file.getName()),
+      fileName: file.getName(),
+      mimeType: file.getMimeType(),
+      mediaType,
+      thumbnailUrl: driveImageUrl_(fileId, 640),
+      imageUrl: mediaType === "video" ? drivePreviewUrl_(fileId) : driveImageUrl_(fileId, 1600),
+      videoUrl: mediaType === "video" ? driveDownloadUrl_(fileId) : "",
+      downloadUrl: mediaType === "video" ? driveDownloadUrl_(fileId) : "",
+      previewUrl: drivePreviewUrl_(fileId),
+      viewUrl: file.getUrl(),
+      createdAt: displayDate_(file.getDateCreated()),
+      updatedAt: displayDate_(file.getLastUpdated()),
+      updatedTimestamp: file.getLastUpdated().getTime(),
+    });
+  }
+  return photos.sort((a, b) => compareDesc_(a.createdAt, b.createdAt) || a.title.localeCompare(b.title, "ko"));
+}
+
+function isGalleryMedia_(file) {
+  const mimeType = text_(file.getMimeType()).toLowerCase();
+  return mimeType.indexOf("image/") === 0 || mimeType.indexOf("video/") === 0;
+}
+
+function galleryMediaType_(file) {
+  const mimeType = text_(file.getMimeType()).toLowerCase();
+  return mimeType.indexOf("video/") === 0 ? "video" : "image";
+}
+
+function galleryPhotoTitle_(name) {
+  return text_(name).replace(/\.[^.]+$/, "") || "자료";
+}
+
+function driveImageUrl_(fileId, width) {
+  const id = encodeURIComponent(fileId);
+  return `https://drive.google.com/thumbnail?id=${id}&sz=w${width}`;
+}
+
+function drivePreviewUrl_(fileId) {
+  const id = encodeURIComponent(fileId);
+  return `https://drive.google.com/file/d/${id}/preview`;
+}
+
+function driveDownloadUrl_(fileId) {
+  const id = encodeURIComponent(fileId);
+  return `https://drive.google.com/uc?export=download&id=${id}`;
+}
+
+function galleryRootFolderId_() {
+  const settings = settings_();
+  return text_(settings.gallery_folder_id || DEFAULT_GALLERY_ROOT_FOLDER_ID);
+}
+
+function galleryWarning_() {
+  const settings = settings_();
+  return text_(settings.gallery_warning || DEFAULT_GALLERY_WARNING);
 }
 
 function settings_() {
@@ -866,9 +1874,28 @@ function studentNameById_(studentId) {
 }
 
 function findSurveyResponse_(surveyId, studentId) {
-  return table_("SurveyResponses").rows.find((row) => {
+  const rows = table_("SurveyResponses").rows.filter((row) => {
     return rowText_(row, "survey_id") === surveyId && rowText_(row, "student_id") === studentId;
-  }) || null;
+  });
+  if (!rows.length) {
+    return null;
+  }
+  rows.sort((a, b) => compareSurveyResponseRowRecency_(b, a));
+  return rows[0];
+}
+
+function compareSurveyResponseRowRecency_(a, b) {
+  const timeA = surveyResponseRowTime_(a);
+  const timeB = surveyResponseRowTime_(b);
+  if (timeA !== timeB) {
+    return timeA - timeB;
+  }
+  return toNumber_(a.rowNumber) - toNumber_(b.rowNumber);
+}
+
+function surveyResponseRowTime_(row) {
+  const date = parseDate_(row.record.updated_at || row.record.submitted_at);
+  return date ? date.getTime() : 0;
 }
 
 function assertSurveyOption_(surveyId, optionId) {
@@ -945,7 +1972,7 @@ function requireSession_(token, type) {
   if (!session) {
     throw appError_("SESSION_EXPIRED", "Login session expired. Please log in again.");
   }
-  if (session.type !== type) {
+  if (type && session.type !== type) {
     throw appError_("FORBIDDEN", "This action is not allowed for the current session.");
   }
   session.lastSeenAt = nowString_();
