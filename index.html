@@ -9,7 +9,7 @@
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <title>동명중 1-1</title>
     <link rel="manifest" href="./manifest.json" />
-    <link rel="stylesheet" href="./styles.css?v=43" />
+    <link rel="stylesheet" href="./styles.css?v=44" />
   </head>
   <body>
     <div class="app-frame" id="app">
@@ -61,12 +61,13 @@
             <p class="eyebrow" id="roleLabel">학생 모드</p>
             <h2 id="headerTitle">홈</h2>
           </div>
-          <button class="icon-button" type="button" id="logoutButton" aria-label="로그아웃">
+          <button class="logout-button" type="button" id="logoutButton" aria-label="로그아웃">
             <svg viewBox="0 0 24 24" aria-hidden="true">
-              <path d="M10 17 15 12 10 7" />
-              <path d="M15 12H3" />
-              <path d="M21 3v18h-7" />
+              <path d="M10 4H5v16h5" />
+              <path d="m15 8 4 4-4 4" />
+              <path d="M19 12H9" />
             </svg>
+            <span>로그아웃</span>
           </button>
         </header>
 
@@ -333,6 +334,131 @@
             </div>
           </section>
 
+          <section class="tab-view shop-view" data-tab="shop">
+            <div class="shop-market-head">
+              <div>
+                <div class="shop-kicker-row">
+                  <p class="eyebrow">YEAR-END POINT MARKET</p>
+                  <span class="shop-test-badge" id="shopTestBadge" hidden>TEST MODE</span>
+                </div>
+                <h3 id="shopTitle">포인트 마켓</h3>
+                <p>모은 포인트로 원하는 상품을 골라 보세요.</p>
+              </div>
+              <button class="shop-cart-button" type="button" id="shopCartButton" aria-label="장바구니 열기">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M6 8h12l1 12H5L6 8Z" />
+                  <path d="M9 9V6a3 3 0 0 1 6 0v3" />
+                </svg>
+                <span>장바구니</span>
+                <b id="shopCartCount" hidden>0</b>
+              </button>
+            </div>
+
+            <section class="shop-wallet-band" id="shopWalletBand">
+              <p>쇼핑 가능 포인트</p>
+              <strong id="shopRemainingPoints">-</strong>
+              <div>
+                <span>예산 <b id="shopBudgetPoints">-</b></span>
+                <span>사용 <b id="shopSpentPoints">-</b></span>
+              </div>
+            </section>
+
+            <div class="shop-closed-notice" id="shopClosedNotice" hidden>
+              <strong>포인트 마켓 준비 중</strong>
+              <span>현재는 상품을 둘러볼 수만 있어요.</span>
+            </div>
+
+            <div class="shop-tools">
+              <label class="shop-search" for="shopSearchInput">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m16 16 4 4" /></svg>
+                <input id="shopSearchInput" type="search" placeholder="상품 검색" autocomplete="off" />
+              </label>
+              <label class="shop-sort" for="shopSortSelect">
+                <span class="sr-only">상품 정렬</span>
+                <select id="shopSortSelect">
+                  <option value="recommended">추천순</option>
+                  <option value="price-asc">낮은 포인트순</option>
+                  <option value="price-desc">높은 포인트순</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="shop-categories" id="shopCategoryList" role="tablist" aria-label="상품 카테고리"></div>
+            <div class="shop-status" id="shopStatus" role="status">상품을 불러오는 중입니다.</div>
+            <div class="shop-product-grid" id="shopProductGrid"></div>
+
+            <section class="shop-orders-section">
+              <div class="shop-section-heading">
+                <div>
+                  <p class="eyebrow">MY ORDERS</p>
+                  <h3>구매 내역</h3>
+                </div>
+                <span id="shopOrderCount">0건</span>
+              </div>
+              <div class="shop-order-list" id="shopOrderList"></div>
+            </section>
+
+            <div class="shop-overlay" id="shopProductOverlay" hidden>
+              <button class="shop-overlay-backdrop" type="button" data-shop-close="product" aria-label="상품 상세 닫기"></button>
+              <section class="shop-bottom-sheet" role="dialog" aria-modal="true" aria-labelledby="shopDetailName">
+                <header>
+                  <span>상품 상세</span>
+                  <button class="icon-button" type="button" data-shop-close="product" aria-label="상품 상세 닫기">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg>
+                  </button>
+                </header>
+                <div class="shop-detail-media" id="shopDetailMedia"></div>
+                <div class="shop-detail-copy">
+                  <span class="shop-product-badge" id="shopDetailBadge" hidden></span>
+                  <h3 id="shopDetailName">상품</h3>
+                  <p id="shopDetailDescription"></p>
+                  <strong id="shopDetailPrice">0P</strong>
+                  <div class="shop-detail-facts" id="shopDetailFacts"></div>
+                </div>
+                <div class="shop-detail-action">
+                  <div class="shop-stepper">
+                    <button type="button" id="shopDetailDecrease" aria-label="수량 줄이기">−</button>
+                    <b id="shopDetailQuantity">1</b>
+                    <button type="button" id="shopDetailIncrease" aria-label="수량 늘리기">+</button>
+                  </div>
+                  <button class="primary-action" type="button" id="shopAddToCartButton">장바구니 담기</button>
+                </div>
+              </section>
+            </div>
+
+            <div class="shop-overlay" id="shopCartOverlay" hidden>
+              <button class="shop-overlay-backdrop" type="button" data-shop-close="cart" aria-label="장바구니 닫기"></button>
+              <section class="shop-bottom-sheet shop-cart-sheet" role="dialog" aria-modal="true" aria-labelledby="shopCartHeading">
+                <header>
+                  <span id="shopCartHeading">장바구니</span>
+                  <button class="icon-button" type="button" data-shop-close="cart" aria-label="장바구니 닫기">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg>
+                  </button>
+                </header>
+                <div class="shop-cart-list" id="shopCartList"></div>
+                <div class="shop-cart-summary">
+                  <p><span>상품 합계</span><b id="shopCartTotal">0P</b></p>
+                  <p><span>현재 잔액</span><b id="shopCartBalance">0P</b></p>
+                  <p class="shop-after-balance"><span>결제 후 잔액</span><strong id="shopCartAfterBalance">0P</strong></p>
+                  <button class="primary-action" type="button" id="shopCheckoutButton">구매하기</button>
+                </div>
+              </section>
+            </div>
+
+            <div class="shop-confirm-overlay" id="shopConfirmOverlay" hidden>
+              <section class="shop-confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="shopConfirmTitle">
+                <p class="eyebrow">FINAL CHECK</p>
+                <h3 id="shopConfirmTitle">구매를 확정할까요?</h3>
+                <p id="shopConfirmText"></p>
+                <strong id="shopConfirmBalance"></strong>
+                <div>
+                  <button class="secondary-action" type="button" id="shopConfirmCancel">취소</button>
+                  <button class="primary-action" type="button" id="shopConfirmButton">구매 확정</button>
+                </div>
+              </section>
+            </div>
+          </section>
+
           <section class="tab-view" data-tab="admin">
             <div class="admin-tabs" role="tablist" aria-label="관리 메뉴">
               <button class="admin-tab is-active" type="button" data-admin-target="notice">공지</button>
@@ -525,6 +651,13 @@
             </svg>
             <span>설문</span>
           </button>
+          <button class="nav-item shop-only" type="button" data-tab-target="shop">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M6 8h12l1 12H5L6 8Z" />
+              <path d="M9 9V6a3 3 0 0 1 6 0v3" />
+            </svg>
+            <span>마켓</span>
+          </button>
           <button class="nav-item" type="button" data-tab-target="gallery">
             <svg viewBox="0 0 24 24" aria-hidden="true">
               <path d="M4 6h16v12H4V6Z" />
@@ -566,6 +699,6 @@
     </div>
 
     <script src="https://cdn.onesignal.com/sdks/web/v16/OneSignalSDK.page.js" defer></script>
-    <script src="./app.js?v=43" defer></script>
+    <script src="./app.js?v=44" defer></script>
   </body>
 </html>

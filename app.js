@@ -67,6 +67,7 @@ const avatarStorageKey = "classroomHqAvatarChoices";
 const profileStorageKey = "classroomHqStudentProfiles";
 const sessionStorageKey = "classroomHqSavedSession";
 const sessionPayloadStorageKey = "classroomHqCachedSessionPayloads";
+const shopCartStoragePrefix = "classroomHqShopCart:";
 const API_URL = "https://script.google.com/macros/s/AKfycbw0S2YHTyVvmOqAvij_KNZ_XjcqMiXuJ7pA_r5aTfGZYH6HxLk_D52qADRCJwSKMfs/exec";
 const studentListLoadingText = "\uBA85\uB2E8\uC744 \uBD88\uB7EC\uC624\uB294 \uC911...";
 const studentListErrorText = "\uBA85\uB2E8\uC744 \uBD88\uB7EC\uC624\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4";
@@ -113,6 +114,26 @@ let state = {
     externalId: "",
   },
   pushError: "",
+  shopAccess: {
+    visible: false,
+    open: false,
+    title: "POINT MARKET",
+    testMode: false,
+  },
+  shop: {
+    status: "idle",
+    error: "",
+    wallet: null,
+    products: [],
+    orders: [],
+    category: "all",
+    search: "",
+    sort: "recommended",
+    cart: [],
+    activeProductId: "",
+    detailQuantity: 1,
+    checkoutId: "",
+  },
 };
 
 const app = document.querySelector("#app");
@@ -556,7 +577,9 @@ async function apiRequest(action, payload = {}) {
   });
   const result = await response.json();
   if (!result.ok) {
-    throw new Error(result.error?.message || "구글 시트 요청에 실패했습니다.");
+    const error = new Error(result.error?.message || "구글 시트 요청에 실패했습니다.");
+    error.code = result.error?.code || "SERVER_ERROR";
+    throw error;
   }
   return result.data;
 }
@@ -835,8 +858,199 @@ function surveyResponseFromApi(response) {
   };
 }
 
+function emptyShopState(studentId = "", cart = []) {
+  return {
+    status: "idle",
+    error: "",
+    studentId,
+    wallet: null,
+    products: [],
+    orders: [],
+    category: "all",
+    search: "",
+    sort: "recommended",
+    cart,
+    activeProductId: "",
+    detailQuantity: 1,
+    checkoutId: "",
+  };
+}
+
+function normalizedShopAccess(access) {
+  return {
+    visible: access?.visible === true,
+    open: access?.visible === true && access?.open === true,
+    title: String(access?.title || "POINT MARKET"),
+    testMode: access?.testMode === true,
+  };
+}
+
+function shopCartStorageKey(studentId = state.apiStudentId) {
+  return `${shopCartStoragePrefix}${studentId}`;
+}
+
+function loadShopCart(studentId) {
+  if (!studentId) return [];
+  try {
+    const cart = JSON.parse(localStorage.getItem(shopCartStorageKey(studentId)) || "[]");
+    if (!Array.isArray(cart)) return [];
+    return cart
+      .map((item) => ({
+        productId: String(item?.productId || ""),
+        quantity: Math.max(0, Math.floor(Number(item?.quantity || 0))),
+      }))
+      .filter((item) => item.productId && item.quantity > 0);
+  } catch {
+    return [];
+  }
+}
+
+function saveShopCart() {
+  if (!state.shop.studentId) return;
+  try {
+    localStorage.setItem(shopCartStorageKey(state.shop.studentId), JSON.stringify(state.shop.cart));
+  } catch {
+    // 장바구니 저장 실패가 앱 전체 사용을 막지 않게 합니다.
+  }
+}
+
+function closeShopOverlays() {
+  ["#shopProductOverlay", "#shopCartOverlay", "#shopConfirmOverlay"].forEach((selector) => {
+    const overlay = qs(selector);
+    if (overlay) overlay.hidden = true;
+  });
+}
+
+function resetShopState({ keepAccess = false } = {}) {
+  closeShopOverlays();
+  state.shop = emptyShopState();
+  if (!keepAccess) {
+    state.shopAccess = normalizedShopAccess(null);
+  }
+  app.classList.toggle("shop-enabled", state.role === "student" && state.shopAccess.visible);
+  if (state.activeTab === "shop" && !state.shopAccess.visible) {
+    setTab("home");
+  }
+  renderShop();
+}
+
+function applyShopAccess(access, studentId) {
+  const nextAccess = normalizedShopAccess(access);
+  const sameStudent = state.shop.studentId === studentId;
+  const changedMode = state.shopAccess.testMode !== nextAccess.testMode;
+  state.shopAccess = nextAccess;
+
+  if (!nextAccess.visible || state.role !== "student") {
+    resetShopState({ keepAccess: true });
+  } else if (!sameStudent || changedMode) {
+    closeShopOverlays();
+    state.shop = emptyShopState(studentId, loadShopCart(studentId));
+  }
+
+  app.classList.toggle("shop-enabled", state.role === "student" && nextAccess.visible);
+  if (!nextAccess.visible && state.activeTab === "shop") {
+    setTab("home");
+  }
+}
+
+function shopProductFromApi(product) {
+  return {
+    productId: String(product?.productId || ""),
+    category: String(product?.category || "기타"),
+    name: String(product?.name || "상품"),
+    description: String(product?.description || ""),
+    pricePoints: Math.max(0, Math.floor(Number(product?.pricePoints || 0))),
+    stockQty: Math.max(0, Math.floor(Number(product?.stockQty || 0))),
+    remainingStock: Math.max(0, Math.floor(Number(product?.remainingStock || 0))),
+    maxPerStudent: Math.max(0, Math.floor(Number(product?.maxPerStudent || 0))),
+    purchasedQty: Math.max(0, Math.floor(Number(product?.purchasedQty || 0))),
+    badge: String(product?.badge || ""),
+    imageUrl: String(product?.imageUrl || ""),
+    sortOrder: Number(product?.sortOrder || 0),
+    active: product?.active !== false,
+  };
+}
+
+function applyShopData(data) {
+  const studentId = state.apiStudentId;
+  applyShopAccess(data?.access, studentId);
+  if (!state.shopAccess.visible) return;
+
+  state.shop.studentId = studentId;
+  state.shop.wallet = data?.wallet
+    ? {
+        budgetPoints: Math.max(0, Math.floor(Number(data.wallet.budgetPoints || 0))),
+        spentPoints: Math.max(0, Math.floor(Number(data.wallet.spentPoints || 0))),
+        remainingPoints: Math.floor(Number(data.wallet.remainingPoints || 0)),
+      }
+    : null;
+  state.shop.products = Array.isArray(data?.products)
+    ? data.products.map(shopProductFromApi).filter((product) => product.productId)
+    : [];
+  state.shop.orders = Array.isArray(data?.orders) ? data.orders.map((order) => ({
+    orderItemId: String(order?.orderItemId || ""),
+    orderId: String(order?.orderId || ""),
+    productId: String(order?.productId || ""),
+    productName: String(order?.productName || "상품"),
+    quantity: Math.max(0, Math.floor(Number(order?.quantity || 0))),
+    unitPricePoints: Math.max(0, Math.floor(Number(order?.unitPricePoints || 0))),
+    totalPoints: Math.max(0, Math.floor(Number(order?.totalPoints || 0))),
+    status: String(order?.status || "ordered").toLowerCase(),
+    createdAt: String(order?.createdAt || ""),
+    fulfilledAt: String(order?.fulfilledAt || ""),
+  })) : [];
+  state.shop.cart = state.shop.cart.map((item) => {
+    const product = state.shop.products.find((entry) => entry.productId === item.productId);
+    if (!product) return null;
+    return { productId: item.productId, quantity: Math.min(item.quantity, shopProductCapacity(product)) };
+  }).filter((item) => item && item.quantity > 0);
+  state.shop.status = "ready";
+  state.shop.error = "";
+  saveShopCart();
+  renderShop();
+}
+
+async function loadShopData(force = false) {
+  if (state.role !== "student" || !state.shopAccess.visible || !state.apiToken) return;
+  if (state.shop.status === "loading") return;
+  if (state.shop.status === "ready" && !force) {
+    renderShop();
+    return;
+  }
+
+  const requestShop = state.shop;
+  const requestToken = state.apiToken;
+  const requestStudentId = state.apiStudentId;
+  const isCurrentRequest = () => state.shop === requestShop && state.apiToken === requestToken
+    && state.apiStudentId === requestStudentId && state.role === "student";
+  state.shop.status = "loading";
+  state.shop.error = "";
+  renderShop();
+  try {
+    const data = await apiRequest("getShopData", { token: requestToken });
+    if (!isCurrentRequest()) return;
+    applyShopData(data);
+  } catch (error) {
+    if (!isCurrentRequest()) return;
+    if (["SHOP_NOT_AVAILABLE", "FORBIDDEN"].includes(error.code)) {
+      applyShopAccess(null, state.apiStudentId);
+      setTab("home");
+      renderAll();
+      return;
+    }
+    state.shop.status = "error";
+    state.shop.error = shopErrorMessage(error);
+    renderShop();
+  }
+}
+
 function applyStudentPayload(home) {
   if (!home) return;
+
+  const incomingStudentId = home.student?.studentId || state.apiStudentId || "";
+  if (state.shop.studentId && state.shop.studentId !== incomingStudentId) {
+    resetShopState();
+  }
 
   applyAvatarItemsFromApi(home.avatarItems);
   if (home.pushConfig) {
@@ -854,6 +1068,7 @@ function applyStudentPayload(home) {
     state.activeStudent = activeIndex;
     state.apiStudentId = students[activeIndex].studentId || state.apiStudentId;
   }
+  applyShopAccess(home.shopAccess, state.apiStudentId || incomingStudentId);
 
   if (Array.isArray(home.notices)) {
     state.notices = home.notices.map(noticeFromApi);
@@ -880,6 +1095,8 @@ function applyStudentPayload(home) {
 
 function applyTeacherPayload(dashboard) {
   if (!dashboard) return;
+
+  applyShopAccess(null, "");
 
   applyAvatarItemsFromApi(dashboard.avatarItems);
   if (dashboard.pushConfig) {
@@ -953,7 +1170,7 @@ async function restoreSavedSession() {
     if (saved.role === "teacher") {
       applyTeacherPayload(cachedPayload);
     } else {
-      applyStudentPayload(cachedPayload);
+      applyStudentPayload({ ...cachedPayload, shopAccess: null });
     }
     setLoginRole(saved.role);
     setScreen("main");
@@ -987,6 +1204,7 @@ async function restoreSavedSession() {
     clearSavedSession();
     state.apiToken = "";
     state.apiStudentId = "";
+    resetShopState();
     setScreen("login");
     showToast("로그인 정보가 만료되어 다시 로그인해 주세요.");
     return false;
@@ -1057,6 +1275,9 @@ function setLoginRole(role) {
 }
 
 function setTab(tab) {
+  if (tab === "shop" && (state.role !== "student" || state.shopAccess.visible !== true)) {
+    tab = "home";
+  }
   state.activeTab = tab;
   qsa(".tab-view").forEach((view) => {
     view.classList.toggle("is-active", view.dataset.tab === tab);
@@ -1072,11 +1293,16 @@ function setTab(tab) {
       avatar: "꾸미기",
       polls: "설문",
       gallery: "갤러리",
+      shop: "포인트 마켓",
       admin: "관리",
     }[tab] || "홈";
   if (tab === "gallery") {
     renderGallery();
     maybeLoadGallery();
+  }
+  if (tab === "shop") {
+    renderShop();
+    loadShopData();
   }
 }
 
@@ -1815,6 +2041,448 @@ function toggleGalleryVideo() {
   }
 }
 
+function formatShopPoints(value) {
+  return `${Math.floor(Number(value || 0)).toLocaleString("ko-KR")}P`;
+}
+
+function shopTone(product) {
+  const seed = `${product.category}${product.productId}`;
+  const total = Array.from(seed).reduce((sum, char) => sum + char.charCodeAt(0), 0);
+  return (total % 4) + 1;
+}
+
+function shopPlaceholderMarkup(product, className = "") {
+  const initial = String(product.name || product.category || "P").trim().charAt(0).toUpperCase() || "P";
+  return `
+    <span class="shop-placeholder shop-tone-${shopTone(product)} ${className}">
+      <b>${escapeHtml(initial)}</b>
+      <span>${escapeHtml(product.category || "POINT MARKET")}</span>
+    </span>
+  `;
+}
+
+function safeShopImageUrl(value) {
+  try {
+    const url = new URL(String(value || ""));
+    return url.protocol === "https:" ? url.href : "";
+  } catch {
+    return "";
+  }
+}
+
+function shopMediaMarkup(product) {
+  const imageUrl = safeShopImageUrl(product.imageUrl);
+  return imageUrl
+    ? `<img src="${escapeHtml(imageUrl)}" alt="${escapeHtml(product.name)}" loading="lazy" decoding="async" />`
+    : shopPlaceholderMarkup(product);
+}
+
+function installShopImageFallbacks(root = document) {
+  root.querySelectorAll(".shop-product-media img, .shop-detail-media img").forEach((image) => {
+    image.addEventListener("error", () => {
+      const product = state.shop.products.find((entry) => entry.productId === image.dataset.productId);
+      if (product && image.parentElement) {
+        image.parentElement.innerHTML = shopPlaceholderMarkup(product);
+      }
+    }, { once: true });
+  });
+}
+
+function shopCartQuantity(productId) {
+  return state.shop.cart.find((item) => item.productId === productId)?.quantity || 0;
+}
+
+function shopProductCapacity(product) {
+  const limitRemaining = product.maxPerStudent > 0
+    ? Math.max(product.maxPerStudent - product.purchasedQty, 0)
+    : Number.POSITIVE_INFINITY;
+  return Math.max(0, Math.min(product.remainingStock, limitRemaining));
+}
+
+function shopAdditionalCapacity(product) {
+  return Math.max(0, shopProductCapacity(product) - shopCartQuantity(product.productId));
+}
+
+function filteredShopProducts() {
+  const search = state.shop.search.trim().toLocaleLowerCase("ko-KR");
+  const products = state.shop.products.filter((product) => {
+    const matchesCategory = state.shop.category === "all" || product.category === state.shop.category;
+    const haystack = `${product.name} ${product.description}`.toLocaleLowerCase("ko-KR");
+    return matchesCategory && (!search || haystack.includes(search));
+  });
+  return products.sort((a, b) => {
+    if (state.shop.sort === "price-asc") return a.pricePoints - b.pricePoints || a.sortOrder - b.sortOrder;
+    if (state.shop.sort === "price-desc") return b.pricePoints - a.pricePoints || a.sortOrder - b.sortOrder;
+    return a.sortOrder - b.sortOrder || a.name.localeCompare(b.name, "ko");
+  });
+}
+
+function renderShopCategories() {
+  const list = qs("#shopCategoryList");
+  if (!list) return;
+  const categories = Array.from(new Set(state.shop.products.map((product) => product.category).filter(Boolean)));
+  if (state.shop.category !== "all" && !categories.includes(state.shop.category)) {
+    state.shop.category = "all";
+  }
+  list.innerHTML = ["all", ...categories].map((category) => `
+    <button class="shop-category-chip ${state.shop.category === category ? "is-active" : ""}" type="button" role="tab"
+      aria-selected="${state.shop.category === category}" data-shop-category="${escapeHtml(category)}">
+      ${escapeHtml(category === "all" ? "전체" : category)}
+    </button>
+  `).join("");
+}
+
+function renderShopProducts() {
+  const grid = qs("#shopProductGrid");
+  const status = qs("#shopStatus");
+  if (!grid || !status) return;
+  grid.innerHTML = "";
+
+  if (state.shop.status === "idle" || state.shop.status === "loading") {
+    status.textContent = "상품을 불러오는 중입니다.";
+    return;
+  }
+  if (state.shop.status === "error") {
+    status.textContent = state.shop.error || "상품을 불러오지 못했습니다.";
+    return;
+  }
+
+  const products = filteredShopProducts();
+  if (!products.length) {
+    status.textContent = state.shop.products.length ? "검색 조건에 맞는 상품이 없습니다." : "아직 등록된 상품이 없습니다.";
+    return;
+  }
+  status.textContent = "";
+
+  grid.innerHTML = products.map((product) => {
+    const soldOut = product.remainingStock <= 0;
+    const lowStock = !soldOut && product.remainingStock <= 3;
+    const stockText = soldOut ? "SOLD OUT" : lowStock ? `${product.remainingStock}개 남음` : `재고 ${product.remainingStock}`;
+    return `
+      <button class="shop-product-card ${soldOut ? "is-sold-out" : ""} ${lowStock ? "is-low-stock" : ""}" type="button"
+        data-shop-product-id="${escapeHtml(product.productId)}" ${soldOut ? "disabled" : ""}>
+        <span class="shop-product-media">
+          ${shopMediaMarkup(product).replace("<img ", `<img data-product-id="${escapeHtml(product.productId)}" `)}
+          ${product.badge ? `<span class="shop-product-badge">${escapeHtml(product.badge)}</span>` : ""}
+        </span>
+        <h4>${escapeHtml(product.name)}</h4>
+        <p>${escapeHtml(product.description || "상품 설명이 준비 중입니다.")}</p>
+        <span class="shop-product-price">
+          <strong>${formatShopPoints(product.pricePoints)}</strong>
+          <span>${stockText}</span>
+        </span>
+      </button>
+    `;
+  }).join("");
+  installShopImageFallbacks(grid);
+}
+
+function shopOrderStatusText(status) {
+  if (status === "fulfilled") return "지급 완료";
+  if (status === "cancelled") return "주문 취소";
+  return "주문 완료";
+}
+
+function renderShopOrders() {
+  const list = qs("#shopOrderList");
+  const count = qs("#shopOrderCount");
+  if (!list || !count) return;
+  const groups = [];
+  const byId = {};
+  state.shop.orders.forEach((order) => {
+    const key = order.orderId || order.orderItemId;
+    if (!byId[key]) {
+      byId[key] = { orderId: key, createdAt: order.createdAt, status: order.status, items: [], total: 0 };
+      groups.push(byId[key]);
+    }
+    byId[key].items.push(order);
+    byId[key].total += order.totalPoints;
+    if (order.status === "fulfilled") byId[key].status = "fulfilled";
+  });
+  count.textContent = `${groups.length}건`;
+  if (!groups.length) {
+    list.innerHTML = '<p class="shop-empty">아직 구매 내역이 없습니다.</p>';
+    return;
+  }
+
+  list.innerHTML = groups.map((group) => `
+    <article class="shop-order-card">
+      <header>
+        <span>${escapeHtml(group.createdAt || "주문")}</span>
+        <b>${shopOrderStatusText(group.status)}</b>
+      </header>
+      <ul>
+        ${group.items.map((item) => `
+          <li><span>${escapeHtml(item.productName)} × ${item.quantity}</span><b>${formatShopPoints(item.totalPoints)}</b></li>
+        `).join("")}
+      </ul>
+      <footer><strong>총 ${formatShopPoints(group.total)}</strong></footer>
+    </article>
+  `).join("");
+}
+
+function renderShop() {
+  const title = qs("#shopTitle");
+  const testBadge = qs("#shopTestBadge");
+  const closedNotice = qs("#shopClosedNotice");
+  const walletBand = qs("#shopWalletBand");
+  if (!title || !walletBand) return;
+
+  app.classList.toggle("shop-enabled", state.role === "student" && state.shopAccess.visible);
+  title.textContent = state.shopAccess.title || "POINT MARKET";
+  testBadge.hidden = !state.shopAccess.testMode;
+  closedNotice.hidden = state.shopAccess.open;
+
+  const wallet = state.shop.wallet;
+  walletBand.classList.toggle("is-missing", state.shop.status === "ready" && !wallet);
+  qs("#shopRemainingPoints").textContent = wallet ? formatShopPoints(wallet.remainingPoints) : state.shop.status === "ready" ? "포인트 설정 필요" : "-";
+  qs("#shopBudgetPoints").textContent = wallet ? formatShopPoints(wallet.budgetPoints) : "-";
+  qs("#shopSpentPoints").textContent = wallet ? formatShopPoints(wallet.spentPoints) : "-";
+  qs("#shopCartCount").textContent = state.shop.cart.reduce((sum, item) => sum + item.quantity, 0);
+  qs("#shopCartCount").hidden = state.shop.cart.length === 0;
+  qs("#shopSearchInput").value = state.shop.search;
+  qs("#shopSortSelect").value = state.shop.sort;
+
+  renderShopCategories();
+  renderShopProducts();
+  renderShopOrders();
+  renderShopCart();
+  if (!qs("#shopProductOverlay").hidden) renderShopDetail();
+}
+
+function activeShopProduct() {
+  return state.shop.products.find((product) => product.productId === state.shop.activeProductId) || null;
+}
+
+function renderShopDetail() {
+  const product = activeShopProduct();
+  if (!product) {
+    closeShopOverlay("product");
+    return;
+  }
+  const media = qs("#shopDetailMedia");
+  media.innerHTML = shopMediaMarkup(product).replace("<img ", `<img data-product-id="${escapeHtml(product.productId)}" `);
+  installShopImageFallbacks(media);
+  qs("#shopDetailName").textContent = product.name;
+  qs("#shopDetailDescription").textContent = product.description || "상품 설명이 준비 중입니다.";
+  qs("#shopDetailPrice").textContent = formatShopPoints(product.pricePoints);
+  qs("#shopDetailBadge").textContent = product.badge;
+  qs("#shopDetailBadge").hidden = !product.badge;
+
+  const capacity = shopAdditionalCapacity(product);
+  state.shop.detailQuantity = Math.max(1, Math.min(state.shop.detailQuantity, Math.max(capacity, 1)));
+  qs("#shopDetailQuantity").textContent = state.shop.detailQuantity;
+  qs("#shopDetailFacts").innerHTML = `
+    <span>남은 재고<b>${product.remainingStock}개</b></span>
+    <span>1인 구매 제한<b>${product.maxPerStudent > 0 ? `${product.maxPerStudent}개` : "제한 없음"}</b></span>
+    <span>이미 구매<b>${product.purchasedQty}개</b></span>
+    <span>추가 구매 가능<b>${capacity}개</b></span>
+  `;
+  qs("#shopDetailDecrease").disabled = state.shop.detailQuantity <= 1;
+  qs("#shopDetailIncrease").disabled = state.shop.detailQuantity >= capacity;
+  const addButton = qs("#shopAddToCartButton");
+  addButton.disabled = !state.shopAccess.open || !state.shop.wallet || capacity <= 0;
+  addButton.textContent = !state.shopAccess.open
+    ? "현재 구매할 수 없어요"
+    : !state.shop.wallet
+      ? "쇼핑 포인트 설정 필요"
+      : capacity <= 0
+        ? "추가 구매 한도 도달"
+        : "장바구니 담기";
+}
+
+function openShopProduct(productId) {
+  const product = state.shop.products.find((entry) => entry.productId === productId);
+  if (!product || product.remainingStock <= 0) return;
+  state.shop.activeProductId = productId;
+  state.shop.detailQuantity = 1;
+  renderShopDetail();
+  qs("#shopProductOverlay").hidden = false;
+}
+
+function closeShopOverlay(type) {
+  const selectors = {
+    product: "#shopProductOverlay",
+    cart: "#shopCartOverlay",
+    confirm: "#shopConfirmOverlay",
+  };
+  const overlay = qs(selectors[type]);
+  if (overlay) overlay.hidden = true;
+  if (type === "product") {
+    state.shop.activeProductId = "";
+    state.shop.detailQuantity = 1;
+  }
+}
+
+function adjustShopDetailQuantity(delta) {
+  const product = activeShopProduct();
+  if (!product) return;
+  const max = shopAdditionalCapacity(product);
+  state.shop.detailQuantity = Math.max(1, Math.min(state.shop.detailQuantity + delta, Math.max(max, 1)));
+  renderShopDetail();
+}
+
+function addActiveShopProductToCart() {
+  const product = activeShopProduct();
+  if (!product || !state.shopAccess.open || !state.shop.wallet) return;
+  const capacity = shopAdditionalCapacity(product);
+  if (capacity <= 0 || state.shop.detailQuantity > capacity) {
+    showToast("이 상품은 더 담을 수 없어요.");
+    return;
+  }
+  const existing = state.shop.cart.find((item) => item.productId === product.productId);
+  if (existing) {
+    existing.quantity += state.shop.detailQuantity;
+  } else {
+    state.shop.cart.push({ productId: product.productId, quantity: state.shop.detailQuantity });
+  }
+  state.shop.checkoutId = "";
+  saveShopCart();
+  closeShopOverlay("product");
+  renderShop();
+  showToast("장바구니에 담았습니다.");
+}
+
+function validShopCartItems() {
+  return state.shop.cart.map((item) => {
+    const product = state.shop.products.find((entry) => entry.productId === item.productId);
+    return product ? { ...item, product } : null;
+  }).filter(Boolean);
+}
+
+function shopCartTotal() {
+  return validShopCartItems().reduce((sum, item) => sum + item.product.pricePoints * item.quantity, 0);
+}
+
+function renderShopCart() {
+  const list = qs("#shopCartList");
+  if (!list) return;
+  const items = validShopCartItems();
+  if (!items.length) {
+    list.innerHTML = '<p class="shop-empty">장바구니가 비어 있습니다.</p>';
+  } else {
+    list.innerHTML = items.map(({ product, quantity }) => `
+      <article class="shop-cart-item">
+        <div>
+          <h4>${escapeHtml(product.name)}</h4>
+          <p>${formatShopPoints(product.pricePoints)} × ${quantity}</p>
+        </div>
+        <strong>${formatShopPoints(product.pricePoints * quantity)}</strong>
+        <footer>
+          <div class="shop-stepper">
+            <button type="button" data-shop-cart-change="-1" data-product-id="${escapeHtml(product.productId)}" aria-label="${escapeHtml(product.name)} 수량 줄이기">−</button>
+            <b>${quantity}</b>
+            <button type="button" data-shop-cart-change="1" data-product-id="${escapeHtml(product.productId)}" aria-label="${escapeHtml(product.name)} 수량 늘리기">+</button>
+          </div>
+          <button class="shop-cart-remove" type="button" data-shop-cart-remove="${escapeHtml(product.productId)}">삭제</button>
+        </footer>
+      </article>
+    `).join("");
+  }
+
+  const total = shopCartTotal();
+  const balance = state.shop.wallet?.remainingPoints || 0;
+  const after = balance - total;
+  qs("#shopCartTotal").textContent = formatShopPoints(total);
+  qs("#shopCartBalance").textContent = formatShopPoints(balance);
+  qs("#shopCartAfterBalance").textContent = formatShopPoints(after);
+  qs("#shopCartAfterBalance").style.color = after < 0 ? "#b54332" : "";
+  const checkoutButton = qs("#shopCheckoutButton");
+  checkoutButton.textContent = total > 0 ? `${formatShopPoints(total)}로 구매하기` : "구매하기";
+  checkoutButton.disabled = !items.length || !state.shopAccess.open || !state.shop.wallet || after < 0;
+}
+
+function openShopCart() {
+  if (!state.shopAccess.visible) return;
+  renderShopCart();
+  qs("#shopCartOverlay").hidden = false;
+}
+
+function changeShopCartQuantity(productId, delta) {
+  const item = state.shop.cart.find((entry) => entry.productId === productId);
+  const product = state.shop.products.find((entry) => entry.productId === productId);
+  if (!item || !product) return;
+  if (delta > 0 && shopAdditionalCapacity(product) <= 0) {
+    showToast("재고 또는 1인 구매 한도를 확인해 주세요.");
+    return;
+  }
+  item.quantity += delta;
+  if (item.quantity <= 0) {
+    state.shop.cart = state.shop.cart.filter((entry) => entry.productId !== productId);
+  }
+  state.shop.checkoutId = "";
+  saveShopCart();
+  renderShop();
+}
+
+function removeShopCartItem(productId) {
+  state.shop.cart = state.shop.cart.filter((item) => item.productId !== productId);
+  state.shop.checkoutId = "";
+  saveShopCart();
+  renderShop();
+}
+
+function createShopCheckoutId() {
+  if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
+  return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+function openShopCheckoutConfirm() {
+  const items = validShopCartItems();
+  const total = shopCartTotal();
+  const balance = state.shop.wallet?.remainingPoints || 0;
+  if (!items.length || !state.shop.wallet || total > balance || !state.shopAccess.open) return;
+  state.shop.checkoutId = state.shop.checkoutId || createShopCheckoutId();
+  qs("#shopConfirmText").textContent = `총 ${formatShopPoints(total)}를 사용하여 ${items.reduce((sum, item) => sum + item.quantity, 0)}개의 상품을 구매할까요?`;
+  qs("#shopConfirmBalance").textContent = `구매 후 ${formatShopPoints(balance - total)} 남음`;
+  qs("#shopConfirmOverlay").hidden = false;
+}
+
+function shopErrorMessage(error) {
+  const messages = {
+    SHOP_OUT_OF_STOCK: "앗, 방금 재고가 부족해졌어요. 장바구니를 다시 확인해 주세요.",
+    SHOP_INSUFFICIENT_POINTS: "쇼핑 포인트가 부족해요.",
+    SHOP_LIMIT_EXCEEDED: error?.message || "1인 구매 가능 수량을 초과했어요.",
+    SHOP_CLOSED: "현재 포인트 마켓은 구매 시간이 아닙니다.",
+    SHOP_WALLET_MISSING: "쇼핑 포인트가 아직 설정되지 않았습니다.",
+    SHOP_PRODUCT_UNAVAILABLE: "현재 구매할 수 없는 상품이 포함되어 있어요.",
+    SHOP_BUSY: "다른 주문을 처리하고 있어요. 잠시 후 다시 시도해 주세요.",
+  };
+  return messages[error?.code] || error?.message || "주문을 처리하지 못했습니다.";
+}
+
+async function completeShopCheckout() {
+  if (!state.shop.checkoutId) return;
+  const requestShop = state.shop;
+  const requestToken = state.apiToken;
+  const isCurrentRequest = () => state.shop === requestShop && state.apiToken === requestToken
+    && state.role === "student";
+  try {
+    const data = await apiRequest("placeShopOrder", {
+      token: state.apiToken,
+      checkoutId: state.shop.checkoutId,
+      items: state.shop.cart.map((item) => ({ productId: item.productId, quantity: item.quantity })),
+    });
+    if (!isCurrentRequest()) return;
+    state.shop.cart = [];
+    state.shop.checkoutId = "";
+    saveShopCart();
+    applyShopData(data);
+    closeShopOverlay("confirm");
+    closeShopOverlay("cart");
+    showToast("구매 완료! 선생님 확인 후 지급됩니다.");
+  } catch (error) {
+    if (!isCurrentRequest()) return;
+    closeShopOverlay("confirm");
+    showToast(shopErrorMessage(error));
+    try {
+      await loadShopData(true);
+    } catch {
+      // 주문 오류 안내를 우선 유지합니다.
+    }
+  }
+}
+
 function renderGoalHistory() {
   const list = qs("#goalHistoryList");
   if (!list) return;
@@ -2058,6 +2726,7 @@ function setAdminPanel(panel) {
 
 function renderAll() {
   app.classList.toggle("teacher-mode", state.role === "teacher");
+  app.classList.toggle("shop-enabled", state.role === "student" && state.shopAccess.visible);
   qs("#roleLabel").textContent = state.role === "teacher" ? "선생님 모드" : "학생 모드";
   renderHome();
   renderNotices();
@@ -2065,6 +2734,7 @@ function renderAll() {
   renderAvatarWorkshop();
   renderPolls();
   renderGallery();
+  renderShop();
   renderGoalHistory();
   renderStudentDetail();
   renderPushStatus();
@@ -2466,6 +3136,7 @@ qs("#logoutButton").addEventListener("click", () => {
   state.galleryError = "";
   state.galleryActiveAlbumId = "";
   state.galleryActivePhotoId = "";
+  resetShopState();
   clearSavedSession();
   disconnectPushIdentity();
   qs("#studentPassword").value = "";
@@ -2485,6 +3156,52 @@ qsa("[data-jump-tab]").forEach((button) => {
     }
   });
 });
+
+qs("#shopSearchInput").addEventListener("input", (event) => {
+  state.shop.search = event.target.value;
+  renderShopProducts();
+});
+
+qs("#shopSortSelect").addEventListener("change", (event) => {
+  state.shop.sort = event.target.value;
+  renderShopProducts();
+});
+
+qs("#shopCategoryList").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-shop-category]");
+  if (!button) return;
+  state.shop.category = button.dataset.shopCategory;
+  renderShopCategories();
+  renderShopProducts();
+});
+
+qs("#shopProductGrid").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-shop-product-id]");
+  if (!button) return;
+  openShopProduct(button.dataset.shopProductId);
+});
+
+qs("#shopCartButton").addEventListener("click", openShopCart);
+qsa("[data-shop-close]").forEach((button) => {
+  button.addEventListener("click", () => closeShopOverlay(button.dataset.shopClose));
+});
+qs("#shopDetailDecrease").addEventListener("click", () => adjustShopDetailQuantity(-1));
+qs("#shopDetailIncrease").addEventListener("click", () => adjustShopDetailQuantity(1));
+qs("#shopAddToCartButton").addEventListener("click", addActiveShopProductToCart);
+qs("#shopCartList").addEventListener("click", (event) => {
+  const changeButton = event.target.closest("[data-shop-cart-change]");
+  if (changeButton) {
+    changeShopCartQuantity(changeButton.dataset.productId, Number(changeButton.dataset.shopCartChange));
+    return;
+  }
+  const removeButton = event.target.closest("[data-shop-cart-remove]");
+  if (removeButton) {
+    removeShopCartItem(removeButton.dataset.shopCartRemove);
+  }
+});
+qs("#shopCheckoutButton").addEventListener("click", openShopCheckoutConfirm);
+qs("#shopConfirmCancel").addEventListener("click", () => closeShopOverlay("confirm"));
+qs("#shopConfirmButton").addEventListener("click", () => withAppBusy(completeShopCheckout, "주문을 확인하고 있습니다."));
 
 qs("#galleryRefreshButton").addEventListener("click", () => withAppBusy(() => loadGallery(true), "갤러리를 새로고침 중입니다."));
 
@@ -2575,6 +3292,18 @@ window.addEventListener("keydown", (event) => {
     return;
   }
   if (event.key === "Escape") {
+    if (!qs("#shopConfirmOverlay").hidden) {
+      closeShopOverlay("confirm");
+      return;
+    }
+    if (!qs("#shopProductOverlay").hidden) {
+      closeShopOverlay("product");
+      return;
+    }
+    if (!qs("#shopCartOverlay").hidden) {
+      closeShopOverlay("cart");
+      return;
+    }
     closeGalleryPhoto();
   }
 });
