@@ -1912,6 +1912,11 @@ body.gallery-viewer-open {
 #accessReport :is(td,th):last-child { text-align: right; }
 #accessReport th { font-size: 12px; color: var(--muted); }
 #accessReport small { display: block; color: var(--muted); margin-top: 3px; }
+#accessReport .push-flag { font-size: 12px; white-space: nowrap; }
+@media (max-width: 375px) {
+  #accessReport td { font-size: 12px; }
+  #accessReport td:nth-child(2) { width: 86px; }
+}
 #accessReport .today { color: #116956; font-weight: 700; }
 .bottom-nav {
   height: calc(var(--nav-h) + env(safe-area-inset-bottom));

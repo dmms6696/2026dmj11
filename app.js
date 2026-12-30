@@ -1283,7 +1283,10 @@ function renderAccess() {
   const today = asOf.slice(0, 10);
   const absent = rows.filter(r => !r.last.startsWith(today));
   const sort = qs("#accessSort").value;
-  const list = sort === "absent" ? absent : [...rows];
+  const pushLabels = {on:"켜짐", off:"꺼짐", none:"미등록", unknown:"확인 불가"};
+  const count = key => rows.filter(r => (r.push || "unknown") === key).length;
+  const list = sort === "absent" ? absent : sort === "noPush"
+    ? rows.filter(r => ["none","off"].includes(r.push)) : [...rows];
   list.sort((a,b) => (sort === "recent" && b.last.localeCompare(a.last)) || Number(a.number) - Number(b.number));
   const elapsed = time => {
     const minutes = (Date.parse(asOf.replace(" ", "T") + "+09:00") - Date.parse(time.replace(" ", "T") + "+09:00")) / 60000;
@@ -1294,12 +1297,15 @@ function renderAccess() {
   qs("#accessReport").innerHTML = `
     <strong>오늘 접속 ${rows.length - absent.length} / ${rows.length}명</strong>
     <p>미접속 ${absent.length}명 · ${escapeHtml(asOf)} 기준</p>
-    <table><thead><tr><th>학생</th><th>최근 접속</th><th>누적 일수</th></tr></thead>
+    <p>알림 켜짐 ${count("on")}명 · 꺼짐 ${count("off")}명 · 미등록 ${count("none")}명${count("unknown") ? " · 확인 불가 " + count("unknown") + "명" : ""}</p>
+    <table><thead><tr><th>학생</th><th>최근 접속</th><th>알림</th><th>누적</th></tr></thead>
     <tbody>${list.map(r => `<tr><td>${escapeHtml(String(r.number))} ${escapeHtml(r.name)}</td>
       <td>${r.last ? escapeHtml(r.last.slice(2).replaceAll("-", ".")) : "기록 없음"}
       ${r.last ? `<small class="${r.last.startsWith(today) ? "today" : ""}">${elapsed(r.last)}</small>` : ""}</td>
+      <td><span class="push-flag ${r.push === "on" ? "today" : ""}">${pushLabels[r.push] || "확인 불가"}</span></td>
       <td>${r.days}일</td></tr>`).join("")}</tbody></table>
     ${list.length ? "" : "<p>해당 학생이 없습니다.</p>"}
+    <p>알림은 계정에 연결된 기기의 구독 상태입니다. 한 대 이상 구독 중이면 켜짐으로 표시됩니다. 실제 수신 여부는 확인할 수 없습니다.</p>
     <p>누적 일수는 확인 가능한 접속 기록 기준입니다. 같은 날 여러 번 접속해도 1일로 집계됩니다.</p>`;
 }
 

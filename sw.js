@@ -1,9 +1,9 @@
-const CACHE_NAME = "classroom-hq-v46";
+const CACHE_NAME = "classroom-hq-v47";
 const ASSETS = [
   "./",
   "./index.html",
-  "./styles.css?v=46",
-  "./app.js?v=46",
+  "./styles.css?v=47",
+  "./app.js?v=47",
   "./manifest.json",
   "./icon.svg",
   "./assets/school-logo.png",
@@ -59,7 +59,7 @@ self.addEventListener("fetch", (event) => {
     url.pathname.endsWith("/index.html") ||
     url.pathname.endsWith("/app.js") ||
     url.pathname.endsWith("/styles.css") ||
-    url.search.includes("v=46");
+    url.search.includes("v=47");
 
   if (isAppShell) {
     event.respondWith(

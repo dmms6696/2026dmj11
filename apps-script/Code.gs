@@ -2025,6 +2025,37 @@ function requireSession_(token, type) {
   return session;
 }
 
+function webPushState_(response) {
+  const code = response.getResponseCode();
+  if (code === 404) return "none";
+  if (code !== 200) return "unknown";
+  const { subscriptions } = JSON.parse(response.getContentText());
+  if (!Array.isArray(subscriptions)) return "unknown";
+  const push = subscriptions.filter(s => /Push$/i.test(s.type));
+  if (!push.length) return "none";
+  if (push.some(s => s.enabled === true && Number(s.notification_types) > 0)) return "on";
+  if (push.some(s => s.enabled !== false && (s.notification_types == null ||
+      !Number.isFinite(Number(s.notification_types)) || Number(s.notification_types) > 0))) return "unknown";
+  return push.every(s => [0, -99].includes(Number(s.notification_types))) ? "none" : "off";
+}
+
+function attachPushStates_(records) {
+  const { appId, apiKey } = privatePushConfig_();
+  if (!appId || !apiKey || !records.size) return;
+  const ids = Array.from(records.keys());
+  const requests = ids.map(id => ({
+    url: "https://api.onesignal.com/apps/" + encodeURIComponent(appId) +
+      "/users/by/external_id/" + encodeURIComponent(pushExternalId_(id)),
+    headers: { Authorization: "Key " + apiKey },
+    followRedirects: false,
+    muteHttpExceptions: true
+  }));
+  UrlFetchApp.fetchAll(requests).forEach((response, i) => {
+    try { records.get(ids[i]).push = webPushState_(response); }
+    catch (_) { records.get(ids[i]).push = "unknown"; }
+  });
+}
+
 function accessReport_(req) {
   requireTeacher_(req.token);
   const props = PropertiesService.getScriptProperties().getProperties();
@@ -2047,8 +2078,9 @@ function accessReport_(req) {
       if (time > record.last) record.last = time;
     });
   });
+  try { attachPushStates_(records); } catch (_) { console.warn("Push status lookup failed"); }
   return { asOf: nowString_(), students: Array.from(records.values(), r => ({
-    number: r.number, name: r.name, last: r.last, days: r.days.size
+    number: r.number, name: r.name, last: r.last, days: r.days.size, push: r.push || "unknown"
   })) };
 }
 
