@@ -629,6 +629,7 @@ function noticeFromApi(notice) {
   const targetIndex = notice.targetStudentId ? studentIndexById(notice.targetStudentId) : null;
   return {
     noticeId: notice.noticeId,
+    status: notice.isDeleted ? "삭제됨" : notice.isActive === false ? "숨김" : "",
     scope: notice.scope || "class",
     title: notice.title || "",
     body: notice.body || "",
@@ -1430,6 +1431,82 @@ function noticeMetaText(notice) {
   return `${labels[notice.scope] || "공지"}${privateNoticeTargetText(notice)} · ${notice.time}`;
 }
 
+function manageNotice(notice) {
+  if (state.role !== "teacher" || !state.apiToken) return;
+  const dialog = document.createElement("dialog");
+  dialog.className = "notice-actions";
+  dialog.setAttribute("aria-label", "공지 관리");
+  document.body.append(dialog);
+  dialog.onclose = () => dialog.remove();
+  const heading = document.createElement("h3");
+  heading.textContent = notice.title;
+  dialog.append(heading);
+  function action(label, click, style = "") {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = style;
+    button.textContent = label;
+    button.onclick = click;
+    dialog.append(button);
+  }
+  function save(operation, fields = {}) {
+    if (state.role !== "teacher" || !state.apiToken) return;
+    dialog.close();
+    withAppBusy(async () => {
+      try {
+        const dashboard = await apiRequest("manageNotice", {
+          token: state.apiToken, noticeId: notice.noticeId, operation, ...fields,
+        });
+        applyTeacherPayload(dashboard);
+        renderAll();
+        showToast({edit:"공지를 수정했습니다.", hide:"공지를 숨겼습니다.", delete:"공지를 삭제했습니다.", restore:"공지를 복원했습니다."}[operation]);
+      } catch (error) {
+        showToast(error.message || "공지를 변경하지 못했습니다.");
+      }
+    }, "공지를 변경하고 있습니다.");
+  }
+  function edit() {
+    dialog.innerHTML = `<h3>공지 수정</h3>
+      <label>공개 범위<select></select></label>
+      <label>받는 학생<select><option value="">학생 선택</option></select></label>
+      <label>제목<input required></label>
+      <label>내용<textarea rows="5" required></textarea></label>`;
+    const [scope, target] = dialog.querySelectorAll("select");
+    scope.innerHTML = qs("#noticeScope").innerHTML;
+    scope.value = notice.scope;
+    students.forEach(s => target.add(new Option(s.name, s.studentId)));
+    target.value = notice.targetStudentId;
+    scope.onchange = () => { target.parentElement.hidden = scope.value !== "private"; };
+    scope.onchange();
+    const title = dialog.querySelector("input");
+    const body = dialog.querySelector("textarea");
+    title.value = notice.title;
+    body.value = notice.body;
+    action("수정 저장", () => {
+      const privateScope = scope.value === "private";
+      target.required = privateScope;
+      if (![target, title, body].every(field => field.reportValidity())) return;
+      if (!title.value.trim() || !body.value.trim()) return alert("제목과 내용을 입력해 주세요.");
+      if (notice.scope === "private" && !privateScope && !confirm("개인 공지 내용을 모든 학생에게 공개할까요?")) return;
+      save("edit", {scope:scope.value, targetStudentId:privateScope ? target.value : "",
+        title:title.value.trim(), body:body.value.trim()});
+    }, "primary");
+    action("취소", () => dialog.close());
+    title.focus();
+  }
+  if (notice.status !== "삭제됨") action("수정", edit);
+  if (notice.status) {
+    action("복원", () => {
+      if (confirm("공지를 기존 대상에게 다시 게시할까요? 기존 게시 기간이 적용됩니다.")) save("restore");
+    });
+  } else action("숨김", () => save("hide"));
+  if (notice.status !== "삭제됨") action("삭제", () => {
+    if (confirm("이 공지를 삭제할까요? 삭제 후에도 교사가 복원할 수 있습니다.")) save("delete");
+  }, "danger");
+  action("취소", () => dialog.close());
+  dialog.showModal();
+}
+
 function renderNotices() {
   const noticeList = qs("#noticeList");
   noticeList.innerHTML = "";
@@ -1450,12 +1527,22 @@ function renderNotices() {
       <header>
         <div>
           <h3>${escapeHtml(notice.title)}</h3>
-          <span class="notice-meta">${notice.time}${privateNoticeTargetText(notice)}</span>
+          <span class="notice-meta">${escapeHtml(notice.time + privateNoticeTargetText(notice))}</span>
         </div>
         <span class="badge ${notice.scope}">${labels[notice.scope]}</span>
       </header>
       <p>${escapeHtml(notice.body)}</p>
     `;
+    if (state.role === "teacher" && notice.noticeId && state.apiToken) {
+      const menu = document.createElement("button");
+      menu.className = "notice-more";
+      menu.title = "공지 관리";
+      menu.setAttribute("aria-label", notice.title + " 공지 관리");
+      menu.textContent = "⋮";
+      menu.onclick = () => manageNotice(notice);
+      card.querySelector("header").append(menu);
+      if (notice.status) card.querySelector("h3").prepend("[" + notice.status + "] ");
+    }
     noticeList.appendChild(card);
   });
 }

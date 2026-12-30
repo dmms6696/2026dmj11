@@ -896,6 +896,17 @@ textarea:focus {
   padding: 14px;
 }
 
+.notice-card header > div { flex: 1; min-width: 0; }
+.notice-card { overflow-wrap: anywhere; }
+.notice-card p { white-space: pre-wrap; }
+.notice-more { width: 40px; height: 44px; margin: -10px -8px 0 -8px; background: transparent; font-size: 24px; }
+.notice-actions { margin: auto; width: min(360px, 92vw); max-height: 85dvh; padding: 20px; border: none; border-radius: 8px; overflow-wrap: anywhere; }
+.notice-actions::backdrop { background: #10262280; }
+.notice-actions button, .notice-actions label:not([hidden]) { display: block; width: 100%; margin-top: 12px; }
+.notice-actions button { min-height: 44px; border-radius: 8px; background: #eef3f2; font-weight: 700; }
+.notice-actions button.danger { color: #ab2835; background: #fff0ef; }
+.notice-actions button.primary { color: white; background: #116956; }
+.notice-actions :is(input,select,textarea) { width: 100%; margin-top: 5px; font-size: 16px; }
 .notice-card header,
 .poll-card header {
   display: flex;

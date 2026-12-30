@@ -328,6 +328,8 @@ function route_(action, req, method) {
       return submitSurveyResponse_(req);
     case "addNotice":
       return addNotice_(req);
+    case "manageNotice":
+      return manageNotice_(req);
     case "addPoints":
       return addPoints_(req);
     case "updateStudentTitle":
@@ -809,9 +811,7 @@ function submitSurveyResponseLocked_(req) {
   return studentPayload_(studentId);
 }
 
-function addNotice_(req) {
-  requireTeacher_(req.token);
-
+function noticeFields_(req) {
   const scope = text_(req.scope || "class").toLowerCase();
   if (["school", "class", "private"].indexOf(scope) === -1) {
     throw appError_("INVALID_SCOPE", "Notice scope must be school, class, or private.");
@@ -828,14 +828,52 @@ function addNotice_(req) {
     throw appError_("TARGET_STUDENT_REQUIRED", "Private notice requires a valid target student.");
   }
 
+  const literal = value => value.startsWith("=") ? "'" + value : value;
+  return { scope, target_student_id: scope === "private" ? targetStudentId : "",
+    title: literal(title), body: literal(body) };
+}
+
+function manageNotice_(req) {
+  requireTeacher_(req.token);
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    const id = text_(req.noticeId);
+    const matches = table_("Notices").rows.filter(row => id && rowText_(row, "notice_id") === id);
+    if (matches.length !== 1) throw appError_("NOTICE_ID", "공지 번호를 확인해 주세요.");
+    const row = matches[0];
+    const deleted = rowText_(row, "is_active") === "deleted";
+    const active = isTruthy_(row.record.is_active);
+    let fields;
+    if (req.operation === "edit" && !deleted) {
+      fields = noticeFields_(req);
+    } else if (req.operation === "hide" && active) {
+      fields = { is_active: false };
+    } else if (req.operation === "delete" && !deleted) {
+      fields = { is_active: "deleted" };
+    } else if (req.operation === "restore" && !active) {
+      fields = { is_active: true };
+    } else {
+      throw appError_("NOTICE_STATE", "공지 상태가 변경되었습니다. 새로고침해 주세요.");
+    }
+    setRecordFields_("Notices", row.rowNumber, fields);
+    SpreadsheetApp.flush();
+  } finally {
+    lock.releaseLock();
+  }
+  return teacherPayload_();
+}
+
+function addNotice_(req) {
+  requireTeacher_(req.token);
+  const fields = noticeFields_(req);
+  const { scope, target_student_id: targetStudentId } = fields;
+  const title = text_(req.title);
   const isActive = req.isActive === undefined && req.is_active === undefined ? true : isTruthy_(req.isActive || req.is_active);
 
   appendRecord_("Notices", {
     notice_id: nextId_("N"),
-    scope,
-    target_student_id: scope === "private" ? targetStudentId : "",
-    title,
-    body,
+    ...fields,
     publish_at: text_(req.publishAt || req.publish_at) || nowString_(),
     expires_at: text_(req.expiresAt || req.expires_at),
     is_active: isActive,
@@ -1087,6 +1125,7 @@ function notices_(activeOnly) {
     .filter((row) => !activeOnly || isWithinDateWindow_(row.record.publish_at, row.record.expires_at))
     .map((row) => ({
       noticeId: rowText_(row, "notice_id"),
+      isDeleted: rowText_(row, "is_active") === "deleted",
       scope: text_(row.record.scope),
       targetStudentId: text_(row.record.target_student_id),
       targetStudentName: rowText_(row, "target_student_id") ? studentNameById_(rowText_(row, "target_student_id")) : "",
