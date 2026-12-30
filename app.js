@@ -1275,7 +1275,67 @@ function setLoginRole(role) {
   syncLoginButtonState();
 }
 
+let accessReport = null;
+let accessRequest = 0;
+function renderAccess() {
+  if (!accessReport || state.role !== "teacher") return;
+  const {students: rows, asOf} = accessReport;
+  const today = asOf.slice(0, 10);
+  const absent = rows.filter(r => !r.last.startsWith(today));
+  const sort = qs("#accessSort").value;
+  const list = sort === "absent" ? absent : [...rows];
+  list.sort((a,b) => (sort === "recent" && b.last.localeCompare(a.last)) || Number(a.number) - Number(b.number));
+  const elapsed = time => {
+    const minutes = (Date.parse(asOf.replace(" ", "T") + "+09:00") - Date.parse(time.replace(" ", "T") + "+09:00")) / 60000;
+    if (minutes < 1) return "방금 전";
+    if (minutes < 60) return minutes + "분 전";
+    return minutes < 1440 ? Math.floor(minutes / 60) + "시간 전" : Math.floor(minutes / 1440) + "일 전";
+  };
+  qs("#accessReport").innerHTML = `
+    <strong>오늘 접속 ${rows.length - absent.length} / ${rows.length}명</strong>
+    <p>미접속 ${absent.length}명 · ${escapeHtml(asOf)} 기준</p>
+    <table><thead><tr><th>학생</th><th>최근 접속</th><th>누적 일수</th></tr></thead>
+    <tbody>${list.map(r => `<tr><td>${escapeHtml(String(r.number))} ${escapeHtml(r.name)}</td>
+      <td>${r.last ? escapeHtml(r.last.slice(2).replaceAll("-", ".")) : "기록 없음"}
+      ${r.last ? `<small class="${r.last.startsWith(today) ? "today" : ""}">${elapsed(r.last)}</small>` : ""}</td>
+      <td>${r.days}일</td></tr>`).join("")}</tbody></table>
+    ${list.length ? "" : "<p>해당 학생이 없습니다.</p>"}
+    <p>누적 일수는 확인 가능한 접속 기록 기준입니다. 같은 날 여러 번 접속해도 1일로 집계됩니다.</p>`;
+}
+
+async function loadAccess() {
+  if (state.role !== "teacher" || !state.apiToken || state.activeTab !== "access") return;
+  const id = ++accessRequest;
+  const panel = qs("#accessReport");
+  accessReport = null;
+  panel.textContent = "접속 기록을 불러오는 중입니다.";
+  qs("#accessRefresh").disabled = true;
+  try {
+    const data = await apiRequest("getAccessReport", {token: state.apiToken});
+    if (id !== accessRequest || state.role !== "teacher") return;
+    accessReport = data;
+    renderAccess();
+  } catch {
+    if (id === accessRequest) panel.textContent = "접속 기록을 불러오지 못했습니다. 다시 시도해 주세요.";
+  } finally {
+    if (id === accessRequest) qs("#accessRefresh").disabled = false;
+  }
+}
+qs("#accessRefresh").onclick = loadAccess;
+qs("#accessSort").onchange = renderAccess;
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden || !state.apiToken || !navigator.onLine) return;
+  if (state.role === "student") apiRequest("studentResume", {token: state.apiToken}).catch(() => {});
+  else if (state.activeTab === "access") loadAccess();
+});
+
 function setTab(tab) {
+  if (tab === "access" && state.role !== "teacher") tab = "home";
+  if (tab !== "access") {
+    accessRequest++;
+    accessReport = null;
+    qs("#accessReport").replaceChildren();
+  }
   if (tab === "shop" && (state.role !== "student" || state.shopAccess.visible !== true)) {
     tab = "home";
   }
@@ -1296,7 +1356,9 @@ function setTab(tab) {
       gallery: "갤러리",
       shop: "포인트 마켓",
       admin: "관리",
+      access: "접속 현황",
     }[tab] || "홈";
+  if (tab === "access") loadAccess();
   if (tab === "gallery") {
     renderGallery();
     maybeLoadGallery();
@@ -3213,6 +3275,7 @@ qs("#loginButton").addEventListener("click", () => withAppBusy(async () => {
 }, "로그인 중입니다."));
 
 qs("#logoutButton").addEventListener("click", () => {
+  if (state.activeTab === "access") setTab("home");
   if (state.apiToken) {
     apiRequest("logout", { token: state.apiToken }).catch(() => {});
   }

@@ -9,7 +9,7 @@
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <title>동명중 1-1</title>
     <link rel="manifest" href="./manifest.json" />
-    <link rel="stylesheet" href="./styles.css?v=45" />
+    <link rel="stylesheet" href="./styles.css?v=46" />
   </head>
   <body>
     <div class="app-frame" id="app">
@@ -459,6 +459,19 @@
             </div>
           </section>
 
+          <section class="tab-view" data-tab="access">
+            <div class="access-tools">
+              <select id="accessSort" aria-label="접속 현황 정렬">
+                <option value="recent">최근 접속순</option>
+                <option value="number">번호순</option>
+                <option value="absent">오늘 미접속</option>
+              </select>
+              <button id="accessRefresh" type="button" title="새로고침" aria-label="새로고침">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9 9 0 0 1 6.74 3.03L21 8m0-5v5h-5m5 4a9 9 0 0 1-9 9 9 9 0 0 1-6.74-3.03L3 16m5 0H3v5"/></svg>
+              </button>
+            </div>
+            <div id="accessReport" aria-live="polite"></div>
+          </section>
           <section class="tab-view" data-tab="admin">
             <div class="admin-tabs" role="tablist" aria-label="관리 메뉴">
               <button class="admin-tab is-active" type="button" data-admin-target="notice">공지</button>
@@ -666,6 +679,10 @@
             </svg>
             <span>갤러리</span>
           </button>
+          <button class="nav-item teacher-only" type="button" data-tab-target="access">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg>
+            <span>접속</span>
+          </button>
           <button class="nav-item teacher-only" type="button" data-tab-target="admin">
             <svg viewBox="0 0 24 24" aria-hidden="true">
               <path d="M12 15.5A3.5 3.5 0 1 0 12 8a3.5 3.5 0 0 0 0 7.5Z" />
@@ -699,6 +716,6 @@
     </div>
 
     <script src="https://cdn.onesignal.com/sdks/web/v16/OneSignalSDK.page.js" defer></script>
-    <script src="./app.js?v=45" defer></script>
+    <script src="./app.js?v=46" defer></script>
   </body>
 </html>

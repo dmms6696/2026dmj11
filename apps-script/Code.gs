@@ -316,6 +316,11 @@ function route_(action, req, method) {
       return getStudentHome_(req);
     case "getTeacherDashboard":
       return getTeacherDashboard_(req);
+    case "getAccessReport":
+      return accessReport_(req);
+    case "studentResume":
+      requireStudent_(req.token);
+      return { ok: true };
     case "getGallery":
       return getGallery_(req);
     case "getShopData":
@@ -2014,16 +2019,61 @@ function requireSession_(token, type) {
   if (type && session.type !== type) {
     throw appError_("FORBIDDEN", "This action is not allowed for the current session.");
   }
+  const previousSeen = session.lastSeenAt;
   session.lastSeenAt = nowString_();
-  saveSession_(cleanToken, session);
+  saveSession_(cleanToken, session, previousSeen);
   return session;
 }
 
-function saveSession_(token, session) {
+function accessReport_(req) {
+  requireTeacher_(req.token);
+  const props = PropertiesService.getScriptProperties().getProperties();
+  const testId = text_(settings_().shop_test_student_id || "S16");
+  const records = new Map();
+  activeStudentRows_().forEach(row => {
+    const id = rowText_(row, "student_id");
+    if (!id || id === testId) return;
+    const saved = JSON.parse(props["studentAccess:" + id] || "{}");
+    records.set(id, { number: rowText_(row, "number"), name: rowText_(row, "name"),
+      last: saved.last || "", days: new Set(saved.days || []) });
+  });
+  // Older sessions retain only their creation and most recent request times.
+  Object.keys(props).filter(key => key.startsWith(sessionKey_(""))).forEach(key => {
+    const session = JSON.parse(props[key]);
+    const record = records.get(session.subjectId);
+    if (session.type !== "student" || !record) return;
+    [session.createdAt, session.lastSeenAt].filter(Boolean).forEach(time => {
+      record.days.add(time.slice(0, 10));
+      if (time > record.last) record.last = time;
+    });
+  });
+  return { asOf: nowString_(), students: Array.from(records.values(), r => ({
+    number: r.number, name: r.name, last: r.last, days: r.days.size
+  })) };
+}
+
+function recordAccess_(session, previousSeen) {
+  const props = PropertiesService.getScriptProperties();
+  const key = "studentAccess:" + session.subjectId;
+  const current = JSON.parse(props.getProperty(key) || "{}");
+  const days = new Set(current.days || []);
+  if (previousSeen) days.add(previousSeen.slice(0, 10));
+  days.add(session.createdAt.slice(0, 10));
+  days.add(session.lastSeenAt.slice(0, 10));
+  const last = current.last > session.lastSeenAt ? current.last : session.lastSeenAt;
+  if (last !== current.last || days.size !== current.days.length) {
+    props.setProperty(key, JSON.stringify({ last, days: Array.from(days) }));
+  }
+}
+
+function saveSession_(token, session, previousSeen) {
   const key = sessionKey_(token);
   const payload = JSON.stringify(session);
   CacheService.getScriptCache().put(key, payload, SESSION_TTL_SECONDS);
   PropertiesService.getScriptProperties().setProperty(key, payload);
+  if (session.type === "student") {
+    try { recordAccess_(session, previousSeen); } catch (error) { console.warn("Student access tracking failed"); }
+  }
 }
 
 function sessionKey_(token) {
